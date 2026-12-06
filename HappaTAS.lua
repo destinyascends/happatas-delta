@@ -10,7 +10,9 @@
 		The absolute Delta folder is used when the executor lets the script see it, otherwise the
 		workspace-relative path is used; the startup line says which one is live.
 
-	Build 2.32-r18 (2026-12-06)
+	Build 2.32-r20 (2026-12-06)
+		r20 zoom uses the real PlayerModule API (BaseCamera subject distance, else ZoomController.SetZoomParameters, else Player bounds)
+		r19 pad restored to the top-right position
 		r18 pad repositioned to the original create-control area (pad is the create UI)
 		r17 create buttons moved onto a full-screen Frame so their scale sizes resolve
 		r16 mobile tree and pad moved into gethui/CoreGui, re-adopted every 2s
@@ -49,7 +51,7 @@
 ]]
 
 local VERSION = "V2.32"
-local BUILD = "2.32-r18 (2026-12-06)"
+local BUILD = "2.32-r20 (2026-12-06)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
@@ -2225,13 +2227,18 @@ do
 	end
 
 	function Bridge.GetZoom()
-		local zc = resolveZoom()
-		Diag.zoom = zc and (zc.ClassName or "found") or "not found"
-		if zc then
-			local ok, z = pcall(zc.GetCameraToSubjectDistance, zc)
-			if ok and type(z) == "number" then return z end
+		local cams = resolve()
+		local ctrl = cams and cams.activeCameraController
+		if ctrl and type(ctrl.GetCameraToSubjectDistance) == "function" then
+			local ok, z = pcall(ctrl.GetCameraToSubjectDistance, ctrl)
+			if ok and type(z) == "number" then Diag.zoom = "camera-controller"; return z end
 		end
-		local cam = workspace.CurrentCamera -- fallback: how far the camera sits from its focus
+		local zc = resolveZoom()
+		if zc and type(zc.GetZoomRadius) == "function" then
+			local ok, z = pcall(zc.GetZoomRadius, zc)
+			if ok and type(z) == "number" then Diag.zoom = "zoom-controller"; return z end
+		end
+		local cam = workspace.CurrentCamera -- last resort: how far the camera sits from its focus
 		return (cam.CFrame.Position - cam.Focus.Position).Magnitude
 	end
 
@@ -2244,12 +2251,32 @@ do
 	end
 
 	function Bridge.SetZoom(zoom, static)
-		if static then Bridge.RemoveZoomSpring() end
 		if type(zoom) ~= "number" then return end
+		-- Read from the engine's own modules (Roblox/Core-Scripts, PlayerModule):
+		--   BaseCamera (the active camera controller) owns SetCameraToSubjectDistance
+		--   ZoomController owns SetZoomParameters(goal, delta) / ReleaseSpring, NOT the above
+		--   Player.CameraMaxZoomDistance is the engine-level bound that always exists
+		local cams = resolve()
+		local ctrl = cams and cams.activeCameraController
+		if ctrl and type(ctrl.SetCameraToSubjectDistance) == "function" then
+			local ok = pcall(ctrl.SetCameraToSubjectDistance, ctrl, zoom)
+			if ok then Diag.zoom = "camera-controller"; return end
+		end
 		local zc = resolveZoom()
-		Diag.zoom = zc and (zc.ClassName or "found") or "not found"
-		if not zc then return end -- nothing owns the zoom here: leave the camera alone
-		pcall(zc.SetCameraToSubjectDistance, zc, zoom)
+		if zc and type(zc.SetZoomParameters) == "function" then
+			local ok = pcall(zc.SetZoomParameters, zc, zoom, 0)
+			if ok then
+				Diag.zoom = "zoom-controller"
+				if static and type(zc.ReleaseSpring) == "function" then pcall(zc.ReleaseSpring, zc) end
+				return
+			end
+		end
+		if LocalPlayer then
+			local ok = pcall(function()
+				LocalPlayer.CameraMaxZoomDistance = math.max(zoom, LocalPlayer.CameraMinZoomDistance)
+			end)
+			Diag.zoom = ok and "player-bounds" or "none"
+		end
 	end
 
 	function Bridge.IsShiftlocked() -- true when shiftlock is currently on
@@ -4365,9 +4392,9 @@ do
 			if not host then return nil end
 			local f = Instance.new("Frame")
 			f.Name = "TASForcePad"
-			f.AnchorPoint = Vector2.new(0, 0.5)
-			f.Position = UDim2.new(0, 10, 0.45, 0)
-			f.Size = UDim2.new(0, 268, 0, 210)
+			f.AnchorPoint = Vector2.new(1, 0)
+			f.Position = UDim2.new(1, -10, 0, 56)
+			f.Size = UDim2.new(0, 190, 0, 258)
 			f.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
 			f.BackgroundTransparency = 0.2
 			f.BorderSizePixel = 0
@@ -4375,7 +4402,7 @@ do
 			f.ZIndex = 40
 			local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 6); c.Parent = f
 			local g = Instance.new("UIGridLayout")
-			g.CellSize = UDim2.new(0, 84, 0, 40)
+			g.CellSize = UDim2.new(0, 88, 0, 38)
 			g.CellPadding = UDim2.new(0, 4, 0, 4)
 			g.Parent = f
 			local buttons = {}
