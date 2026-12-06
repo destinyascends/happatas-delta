@@ -10,7 +10,8 @@
 		The absolute Delta folder is used when the executor lets the script see it, otherwise the
 		workspace-relative path is used; the startup line says which one is live.
 
-	Build 2.32-r9  (2026-12-06)
+	Build 2.32-r10 (2026-12-06)
+		r10 forced create pad beside the mode row (the original create buttons never became visible)
 		r9  death no longer cancels create mode; mode changes are logged with their source line; executor probe fixed
 		r8  diagnostics mode: toggle in Menu > Settings, collects silently, export writes a report file
 		r7  diagnostics live in Menu > Settings
@@ -40,7 +41,7 @@
 ]]
 
 local VERSION = "V2.32"
-local BUILD = "2.32-r9 (2026-12-06)"
+local BUILD = "2.32-r10 (2026-12-06)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
@@ -4343,8 +4344,67 @@ do
 
 		-- the create controls exist exactly while the tool is in create mode, whichever way it got
 		-- there (on-screen button, keyboard, Return, a loaded run): every mode function ends here
+		-- r10: a create pad parented beside the mode buttons, which we know render.
+		-- The original MobileCreate buttons exist but never became visible on this executor,
+		-- so create mode had no controls at all. This one cannot fail silently: if the mode
+		-- row is on screen, this pad is in the same parent and shows with it.
+		local ForcePad
+		local function BuildForcePad()
+			if ForcePad and ForcePad.Parent then return ForcePad end
+			local host = MobileUI.MobileModes.Parent
+			if not host then return nil end
+			local f = Instance.new("Frame")
+			f.Name = "TASForcePad"
+			f.AnchorPoint = Vector2.new(0, 0.5)
+			f.Position = UDim2.new(0, 4, 0.5, 0)
+			f.Size = UDim2.new(0, 258, 0, 176)
+			f.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
+			f.BackgroundTransparency = 0.15
+			f.BorderSizePixel = 0
+			f.Visible = false
+			f.ZIndex = 20
+			local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 6); c.Parent = f
+			local g = Instance.new("UIGridLayout")
+			g.CellSize = UDim2.new(0, 80, 0, 36)
+			g.CellPadding = UDim2.new(0, 4, 0, 4)
+			g.Parent = f
+			local function btn(text, fn)
+				local b = Instance.new("TextButton")
+				b.Text = text
+				b.Font = Enum.Font.Code
+				b.TextSize = 16
+				b.BackgroundColor3 = Color3.fromRGB(55, 55, 55)
+				b.TextColor3 = Color3.new(1, 1, 1)
+				b.BorderSizePixel = 0
+				b.AutoButtonColor = true
+				b.ZIndex = 21
+				local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 5); bc.Parent = b
+				b.MouseButton1Click:Connect(function()
+					Diag.push("pad", text)
+					pcall(fn)
+				end)
+				b.Parent = f
+			end
+			btn("pause", function() inputs.Pause() end)
+			btn("play", function() inputs.Unpause() end)
+			btn("<<", function() inputs.Back() end)
+			btn(">>", function() inputs.Forward() end)
+			btn("<1f", function() inputs.Back1F() end)
+			btn("1f>", function() inputs.Forward1F() end)
+			btn("return", function() inputs.Return() end)
+			btn("look", function() inputs.LookAround() end)
+			btn("delete", function() inputs.Delete(true) end)
+			btn("optimize", function() inputs.Optimize(true) end)
+			f.Parent = host
+			ForcePad = f
+			return f
+		end
+
 		function SyncMobile()
 			ShowCreateButtons(mode == 2)
+			local okPad, pad = pcall(BuildForcePad)
+			if okPad and pad then pad.Visible = (mode == 2) end
+			Diag.push("pad", "sync mode=" .. tostring(mode) .. " pad=" .. tostring(okPad and pad ~= nil))
 		end
 		on(MobileUI.MobileModes.Mode1Mobile.MouseButton1Click, function()
 			local ok, err = pcall(inputs.Idle)
