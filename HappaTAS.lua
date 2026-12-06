@@ -10,7 +10,8 @@
 		The absolute Delta folder is used when the executor lets the script see it, otherwise the
 		workspace-relative path is used; the startup line says which one is live.
 
-	Build 2.32-r12 (2026-12-06)
+	Build 2.32-r13 (2026-12-06)
+		r13 original create buttons forced at load (retried), pad always active
 		r12 original create buttons forced visible: ancestors, ScreenGui and re-parented into Gui
 		r11 pad always visible, parented to the ScreenGui, inert outside create mode
 		r10 forced create pad beside the mode row (never rendered - superseded)
@@ -43,7 +44,7 @@
 ]]
 
 local VERSION = "V2.32"
-local BUILD = "2.32-r12 (2026-12-06)"
+local BUILD = "2.32-r13 (2026-12-06)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
@@ -4382,12 +4383,7 @@ do
 				b.ZIndex = 41
 				local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 5); bc.Parent = b
 				b.MouseButton1Click:Connect(function()
-					if mode ~= 2 then
-						Diag.push("pad", text .. " ignored, mode=" .. tostring(mode))
-						pcall(SetStatus, "Switch to create (2) to use the pad")
-						return
-					end
-					Diag.push("pad", text)
+					Diag.push("pad", text .. " (mode=" .. tostring(mode) .. ")")
 					pcall(fn)
 				end)
 				b.Parent = f
@@ -4410,6 +4406,12 @@ do
 		end
 
 		pcall(function() BuildForcePad() end)   -- always on screen from load
+		task.spawn(function()
+			for _, d in ipairs({ 0, 1, 3, 6 }) do
+				if d > 0 then task.wait(d - (d == 1 and 0 or 0)) end
+				pcall(ForceMobileCreate)
+			end
+		end)
 
 		-- r12: the original create buttons never rendered. Rather than guess, force every
 		-- ancestor visible, lift the ScreenGui, and if that fails re-parent them into the
@@ -4458,15 +4460,7 @@ do
 			ShowCreateButtons(mode == 2)
 			if mode == 2 then pcall(ForceMobileCreate) end
 			local okPad, pad = pcall(BuildForcePad)
-			if okPad and pad then
-				pad.Visible = true
-				for _, b in ipairs(pad:GetChildren()) do
-					if b:IsA("TextButton") then
-						b.BackgroundTransparency = (mode == 2) and 0 or 0.55
-						b.TextTransparency = (mode == 2) and 0 or 0.45
-					end
-				end
-			end
+			if okPad and pad then pad.Visible = true end
 			Diag.push("pad", "sync mode=" .. tostring(mode) .. " ok=" .. tostring(okPad))
 		end
 		on(MobileUI.MobileModes.Mode1Mobile.MouseButton1Click, function()
