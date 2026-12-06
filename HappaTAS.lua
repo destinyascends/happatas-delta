@@ -10,7 +10,8 @@
 		The absolute Delta folder is used when the executor lets the script see it, otherwise the
 		workspace-relative path is used; the startup line says which one is live.
 
-	Build 2.32-r11 (2026-12-06)
+	Build 2.32-r12 (2026-12-06)
+		r12 original create buttons forced visible: ancestors, ScreenGui and re-parented into Gui
 		r11 pad always visible, parented to the ScreenGui, inert outside create mode
 		r10 forced create pad beside the mode row (never rendered - superseded)
 		r9  death no longer cancels create mode; mode changes are logged with their source line; executor probe fixed
@@ -42,7 +43,7 @@
 ]]
 
 local VERSION = "V2.32"
-local BUILD = "2.32-r11 (2026-12-06)"
+local BUILD = "2.32-r12 (2026-12-06)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
@@ -4410,8 +4411,52 @@ do
 
 		pcall(function() BuildForcePad() end)   -- always on screen from load
 
+		-- r12: the original create buttons never rendered. Rather than guess, force every
+		-- ancestor visible, lift the ScreenGui, and if that fails re-parent them into the
+		-- ScreenGui we know renders (the one the pad lives in). Everything is logged.
+		local MobileForced = false
+		local function ForceMobileCreate()
+			if MobileForced then return end
+			MobileForced = true
+			local create = MobileUI and MobileUI.MobileCreate
+			if not create then Diag.push("force", "MobileCreate missing"); return end
+			local kids = create:GetChildren()
+			Diag.push("force", "MobileCreate children=" .. tostring(#kids) .. " host=" .. tostring(create.Parent))
+			-- 1. walk the ancestor chain and print it once
+			pcall(function()
+				local node, depth = create, 0
+				while node and depth < 8 do
+					Diag.push("force", string.rep(">", depth) .. " " .. node.Name .. " (" .. node.ClassName .. ")" ..
+						(node:IsA("GuiObject") and (" vis=" .. tostring(node.Visible) .. " size=" .. tostring(node.AbsoluteSize)) or ""))
+					node = node.Parent
+					depth = depth + 1
+				end
+			end)
+			-- 2. force every ancestor visible and lift the gui
+			pcall(function()
+				local node = create
+				while node do
+					if node:IsA("GuiObject") then node.Visible = true end
+					if node:IsA("ScreenGui") then node.Enabled = true; node.DisplayOrder = 999 end
+					node = node.Parent
+				end
+			end)
+			-- 3. worst case: move the buttons into the ScreenGui that we know draws
+			for _, b in ipairs(kids) do
+				if b:IsA("GuiObject") then
+					pcall(function()
+						b.Visible = true
+						b.ZIndex = 60
+						if Gui and b.Parent ~= Gui then b.Parent = Gui end
+					end)
+				end
+			end
+			Diag.push("force", "moved " .. tostring(#kids) .. " create buttons into " .. tostring(Gui))
+		end
+
 		function SyncMobile()
 			ShowCreateButtons(mode == 2)
+			if mode == 2 then pcall(ForceMobileCreate) end
 			local okPad, pad = pcall(BuildForcePad)
 			if okPad and pad then
 				pad.Visible = true
