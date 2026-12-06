@@ -10,8 +10,9 @@
 		The absolute Delta folder is used when the executor lets the script see it, otherwise the
 		workspace-relative path is used; the startup line says which one is live.
 
-	Build 2.32-r10 (2026-12-06)
-		r10 forced create pad beside the mode row (the original create buttons never became visible)
+	Build 2.32-r11 (2026-12-06)
+		r11 pad always visible, parented to the ScreenGui, inert outside create mode
+		r10 forced create pad beside the mode row (never rendered - superseded)
 		r9  death no longer cancels create mode; mode changes are logged with their source line; executor probe fixed
 		r8  diagnostics mode: toggle in Menu > Settings, collects silently, export writes a report file
 		r7  diagnostics live in Menu > Settings
@@ -41,7 +42,7 @@
 ]]
 
 local VERSION = "V2.32"
-local BUILD = "2.32-r10 (2026-12-06)"
+local BUILD = "2.32-r11 (2026-12-06)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
@@ -4344,46 +4345,52 @@ do
 
 		-- the create controls exist exactly while the tool is in create mode, whichever way it got
 		-- there (on-screen button, keyboard, Return, a loaded run): every mode function ends here
-		-- r10: a create pad parented beside the mode buttons, which we know render.
-		-- The original MobileCreate buttons exist but never became visible on this executor,
-		-- so create mode had no controls at all. This one cannot fail silently: if the mode
-		-- row is on screen, this pad is in the same parent and shows with it.
+		-- r11: the pad is always on screen and parented straight to the ScreenGui, because
+		-- nothing parented into the mobile folders ever rendered on this executor. Buttons
+		-- only act while mode == 2 (create); in idle and test they are inert and dimmed.
 		local ForcePad
 		local function BuildForcePad()
 			if ForcePad and ForcePad.Parent then return ForcePad end
-			local host = MobileUI.MobileModes.Parent
+			local host = Gui
+			if not host then host = MobileUI.MobileModes.Parent end
 			if not host then return nil end
 			local f = Instance.new("Frame")
 			f.Name = "TASForcePad"
-			f.AnchorPoint = Vector2.new(0, 0.5)
-			f.Position = UDim2.new(0, 4, 0.5, 0)
-			f.Size = UDim2.new(0, 258, 0, 176)
+			f.AnchorPoint = Vector2.new(1, 0)
+			f.Position = UDim2.new(1, -10, 0, 56)
+			f.Size = UDim2.new(0, 190, 0, 258)
 			f.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
-			f.BackgroundTransparency = 0.15
+			f.BackgroundTransparency = 0.2
 			f.BorderSizePixel = 0
-			f.Visible = false
-			f.ZIndex = 20
+			f.Visible = true
+			f.ZIndex = 40
 			local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 6); c.Parent = f
 			local g = Instance.new("UIGridLayout")
-			g.CellSize = UDim2.new(0, 80, 0, 36)
+			g.CellSize = UDim2.new(0, 88, 0, 38)
 			g.CellPadding = UDim2.new(0, 4, 0, 4)
 			g.Parent = f
+			local buttons = {}
 			local function btn(text, fn)
 				local b = Instance.new("TextButton")
 				b.Text = text
 				b.Font = Enum.Font.Code
-				b.TextSize = 16
+				b.TextSize = 15
 				b.BackgroundColor3 = Color3.fromRGB(55, 55, 55)
 				b.TextColor3 = Color3.new(1, 1, 1)
 				b.BorderSizePixel = 0
-				b.AutoButtonColor = true
-				b.ZIndex = 21
+				b.ZIndex = 41
 				local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 5); bc.Parent = b
 				b.MouseButton1Click:Connect(function()
+					if mode ~= 2 then
+						Diag.push("pad", text .. " ignored, mode=" .. tostring(mode))
+						pcall(SetStatus, "Switch to create (2) to use the pad")
+						return
+					end
 					Diag.push("pad", text)
 					pcall(fn)
 				end)
 				b.Parent = f
+				buttons[#buttons + 1] = b
 			end
 			btn("pause", function() inputs.Pause() end)
 			btn("play", function() inputs.Unpause() end)
@@ -4397,14 +4404,25 @@ do
 			btn("optimize", function() inputs.Optimize(true) end)
 			f.Parent = host
 			ForcePad = f
+			Diag.push("pad", "built in " .. tostring(host) .. " buttons=" .. tostring(#buttons))
 			return f
 		end
+
+		pcall(function() BuildForcePad() end)   -- always on screen from load
 
 		function SyncMobile()
 			ShowCreateButtons(mode == 2)
 			local okPad, pad = pcall(BuildForcePad)
-			if okPad and pad then pad.Visible = (mode == 2) end
-			Diag.push("pad", "sync mode=" .. tostring(mode) .. " pad=" .. tostring(okPad and pad ~= nil))
+			if okPad and pad then
+				pad.Visible = true
+				for _, b in ipairs(pad:GetChildren()) do
+					if b:IsA("TextButton") then
+						b.BackgroundTransparency = (mode == 2) and 0 or 0.55
+						b.TextTransparency = (mode == 2) and 0 or 0.45
+					end
+				end
+			end
+			Diag.push("pad", "sync mode=" .. tostring(mode) .. " ok=" .. tostring(okPad))
 		end
 		on(MobileUI.MobileModes.Mode1Mobile.MouseButton1Click, function()
 			local ok, err = pcall(inputs.Idle)
