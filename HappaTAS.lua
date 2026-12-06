@@ -10,7 +10,8 @@
 		The absolute Delta folder is used when the executor lets the script see it, otherwise the
 		workspace-relative path is used; the startup line says which one is live.
 
-	Build 2.32-r15 (2026-12-06)
+	Build 2.32-r16 (2026-12-06)
+		r16 mobile tree and pad moved into gethui/CoreGui, re-adopted every 2s
 		r15 mobile tree adopted into the ScreenGui the pad uses, re-done on respawn
 		r14 on-pad readout of the create-button move result
 		r13 original create buttons forced at load (retried), pad always active
@@ -46,7 +47,7 @@
 ]]
 
 local VERSION = "V2.32"
-local BUILD = "2.32-r15 (2026-12-06)"
+local BUILD = "2.32-r16 (2026-12-06)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
@@ -4355,7 +4356,9 @@ do
 		local ForcePad
 		local function BuildForcePad()
 			if ForcePad and ForcePad.Parent then return ForcePad end
-			local host = Gui
+			local okS, safeGui = pcall(GetSafeGui)
+			if not okS then Diag.push("safe", "GetSafeGui threw: " .. tostring(safeGui)) end
+			local host = (okS and safeGui) or Gui
 			if not host then host = MobileUI.MobileModes.Parent end
 			if not host then return nil end
 			local f = Instance.new("Frame")
@@ -4417,6 +4420,7 @@ do
 			f.Parent = host
 			ForcePad = f
 			Diag.padInfo = info
+			pcall(function() warnf("pad host: " .. tostring(host and host:GetFullName())) end)
 			Diag.push("pad", "built in " .. tostring(host) .. " buttons=" .. tostring(#buttons))
 			return f
 		end
@@ -4426,6 +4430,12 @@ do
 		if LocalPlayer then
 			pcall(function() LocalPlayer.CharacterAdded:Connect(function() task.wait(0.5); pcall(AdoptMobile) end) end)
 		end
+		task.spawn(function()
+			while true do
+				task.wait(2)
+				pcall(AdoptMobile)
+			end
+		end)
 		task.spawn(function()
 			for _, d in ipairs({ 0, 1, 3, 6 }) do
 				if d > 0 then task.wait(d - (d == 1 and 0 or 0)) end
@@ -4439,11 +4449,35 @@ do
 		-- r15: the dbg button proved the whole Mobile tree renders in some games and not others,
 		-- so the tree is being adopted into (or wiped from) a different container per game.
 		-- Put it where the pad lives, and re-do it on respawn.
+		local SafeGui
+		local function GetSafeGui()
+			if SafeGui and SafeGui.Parent then return SafeGui end
+			local host
+			pcall(function() local ok, h = pcall(gethui); if ok and h then host = h end end)
+			if not host then pcall(function() host = game:GetService("CoreGui") end) end
+			if not host then return nil end
+			local okG, g = pcall(function()
+				local sg = Instance.new("ScreenGui")
+				sg.Name = "HappaTAS_Safe"
+				sg.ResetOnSpawn = false
+				sg.IgnoreGuiInset = true
+				sg.DisplayOrder = 9999
+				sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+				sg.Parent = host
+				return sg
+			end)
+			if not okG or not g then Diag.push("safe", "could not create ScreenGui: " .. tostring(g)); return nil end
+			SafeGui = g
+			Diag.push("safe", "container=" .. tostring(host) .. " gui=" .. tostring(g))
+			return g
+		end
+
 		local function AdoptMobile()
 			if not (MobileUI and Gui) then return end
-			if MobileUI.Parent ~= Gui then
-				local okA, errA = pcall(function() MobileUI.Parent = Gui end)
-				Diag.push("adopt", "moved Mobile -> Gui ok=" .. tostring(okA) .. " " .. tostring(errA))
+			local safe = GetSafeGui() or Gui
+			if MobileUI.Parent ~= safe then
+				local okA, errA = pcall(function() MobileUI.Parent = safe end)
+				Diag.push("adopt", "moved Mobile -> " .. tostring(safe) .. " ok=" .. tostring(okA) .. " " .. tostring(errA))
 			end
 			for _, node in ipairs({ MobileUI, MobileUI:FindFirstChild("MobileModes"),
 				MobileUI:FindFirstChild("MobileCreate"), MobileUI:FindFirstChild("MobileOptions") }) do
