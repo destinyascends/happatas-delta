@@ -10,7 +10,8 @@
 		The absolute Delta folder is used when the executor lets the script see it, otherwise the
 		workspace-relative path is used; the startup line says which one is live.
 
-	Build 2.32-r14 (2026-12-06)
+	Build 2.32-r15 (2026-12-06)
+		r15 mobile tree adopted into the ScreenGui the pad uses, re-done on respawn
 		r14 on-pad readout of the create-button move result
 		r13 original create buttons forced at load (retried), pad always active
 		r12 original create buttons forced visible: ancestors, ScreenGui and re-parented into Gui
@@ -45,7 +46,7 @@
 ]]
 
 local VERSION = "V2.32"
-local BUILD = "2.32-r14 (2026-12-06)"
+local BUILD = "2.32-r15 (2026-12-06)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
@@ -4421,6 +4422,10 @@ do
 		end
 
 		pcall(function() BuildForcePad() end)   -- always on screen from load
+		pcall(AdoptMobile)
+		if LocalPlayer then
+			pcall(function() LocalPlayer.CharacterAdded:Connect(function() task.wait(0.5); pcall(AdoptMobile) end) end)
+		end
 		task.spawn(function()
 			for _, d in ipairs({ 0, 1, 3, 6 }) do
 				if d > 0 then task.wait(d - (d == 1 and 0 or 0)) end
@@ -4431,6 +4436,25 @@ do
 		-- r12: the original create buttons never rendered. Rather than guess, force every
 		-- ancestor visible, lift the ScreenGui, and if that fails re-parent them into the
 		-- ScreenGui we know renders (the one the pad lives in). Everything is logged.
+		-- r15: the dbg button proved the whole Mobile tree renders in some games and not others,
+		-- so the tree is being adopted into (or wiped from) a different container per game.
+		-- Put it where the pad lives, and re-do it on respawn.
+		local function AdoptMobile()
+			if not (MobileUI and Gui) then return end
+			if MobileUI.Parent ~= Gui then
+				local okA, errA = pcall(function() MobileUI.Parent = Gui end)
+				Diag.push("adopt", "moved Mobile -> Gui ok=" .. tostring(okA) .. " " .. tostring(errA))
+			end
+			for _, node in ipairs({ MobileUI, MobileUI:FindFirstChild("MobileModes"),
+				MobileUI:FindFirstChild("MobileCreate"), MobileUI:FindFirstChild("MobileOptions") }) do
+				if node then
+					for _, c in ipairs(node:GetChildren()) do
+						if c:IsA("GuiObject") then pcall(function() c.Visible = true; c.ZIndex = 60 end) end
+					end
+				end
+			end
+		end
+
 		local MobileForced = false
 		local function ForceMobileCreate()
 			if MobileForced then return end
@@ -4481,6 +4505,7 @@ do
 
 		function SyncMobile()
 			ShowCreateButtons(mode == 2)
+			pcall(AdoptMobile)
 			if mode == 2 then pcall(ForceMobileCreate) end
 			local okPad, pad = pcall(BuildForcePad)
 			if okPad and pad then pad.Visible = true end
