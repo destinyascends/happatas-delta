@@ -10,7 +10,8 @@
 		The absolute Delta folder is used when the executor lets the script see it, otherwise the
 		workspace-relative path is used; the startup line says which one is live.
 
-	Build 2.32-r13 (2026-12-06)
+	Build 2.32-r14 (2026-12-06)
+		r14 on-pad readout of the create-button move result
 		r13 original create buttons forced at load (retried), pad always active
 		r12 original create buttons forced visible: ancestors, ScreenGui and re-parented into Gui
 		r11 pad always visible, parented to the ScreenGui, inert outside create mode
@@ -44,7 +45,7 @@
 ]]
 
 local VERSION = "V2.32"
-local BUILD = "2.32-r13 (2026-12-06)"
+local BUILD = "2.32-r14 (2026-12-06)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
@@ -4399,8 +4400,22 @@ do
 			btn("look", function() inputs.LookAround() end)
 			btn("delete", function() inputs.Delete(true) end)
 			btn("optimize", function() inputs.Optimize(true) end)
+			local info = Instance.new("TextLabel")
+			info.Name = "Info"
+			info.BackgroundTransparency = 1
+			info.Size = UDim2.new(0, 180, 0, 34)
+			info.Font = Enum.Font.Code
+			info.TextSize = 12
+			info.TextColor3 = Color3.fromRGB(255, 240, 160)
+			info.TextWrapped = true
+			info.TextXAlignment = Enum.TextXAlignment.Left
+			info.Text = "mc: ?"
+			info.ZIndex = 41
+			info.Parent = f
+
 			f.Parent = host
 			ForcePad = f
+			Diag.padInfo = info
 			Diag.push("pad", "built in " .. tostring(host) .. " buttons=" .. tostring(#buttons))
 			return f
 		end
@@ -4454,6 +4469,14 @@ do
 				end
 			end
 			Diag.push("force", "moved " .. tostring(#kids) .. " create buttons into " .. tostring(Gui))
+			if Diag.padInfo then
+				local shown = 0
+				for _, b in ipairs(kids) do
+					if b:IsA("GuiObject") and b.Visible and b.AbsoluteSize.X > 0 then shown = shown + 1 end
+				end
+				Diag.padInfo.Text = "mc kids=" .. tostring(#kids) .. " shown=" .. tostring(shown) ..
+					" gui=" .. tostring(Gui and Gui.Enabled)
+			end
 		end
 
 		function SyncMobile()
