@@ -1,7 +1,9 @@
 # HappaTAS Delta
 
 Single-file HappaTAS 2.32 port for the **Delta** executor (iOS/Android). Client-side only: no server,
-no DataStore. Saves go to `/storage/emulated/0/Delta/HappaTAS/`.
+no DataStore. Saves go to Delta's workspace folder (`HappaTAS/...` inside the executor's writable root). On Android
+that is `/storage/emulated/0/Delta/HappaTAS/`; on iOS it lives inside Delta's app container and is
+reachable through the Files app.
 
 ## Run it
 
@@ -22,7 +24,8 @@ Menu > Settings has a **DIAGNOSTICS** box:
 
 - **mode: ON/OFF** - while on, the script silently collects state samples, its own log lines and a
   GUI dump. Nothing is written until you press export.
-- **export report** - writes a text file to `<Delta>/HappaTAS/Diagnostics/<PlaceId>-<timestamp>.txt`
+- **export report** - writes a text file to `HappaTAS/Diagnostics/<PlaceId>-<timestamp>.txt` inside the
+  same workspace
   next to your TAS saves. The panel shows the exact path it wrote.
 - The report contains: build, place/job, executor capability table, every setting, a live state
   sample, the last error, a UI tree dump (name/class/visible/size) and the event log.
