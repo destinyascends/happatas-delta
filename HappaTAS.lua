@@ -10,7 +10,8 @@
 		The absolute Delta folder is used when the executor lets the script see it, otherwise the
 		workspace-relative path is used; the startup line says which one is live.
 
-	Build 2.32-r8  (2026-12-06)
+	Build 2.32-r9  (2026-12-06)
+		r9  death no longer cancels create mode; mode changes are logged with their source line; executor probe fixed
 		r8  diagnostics mode: toggle in Menu > Settings, collects silently, export writes a report file
 		r7  diagnostics live in Menu > Settings
 		r6  on-screen diagnostics panel (dbg button); mode switches no longer lose the pad on error
@@ -39,11 +40,16 @@
 ]]
 
 local VERSION = "V2.32"
-local BUILD = "2.32-r8 (2026-12-06)"
+local BUILD = "2.32-r9 (2026-12-06)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
 local Diag = { zoom = "not probed", lastErr = "", enabled = false, events = {}, cap = 800, running = false }
+local function TASWhere()
+	local ok, src, line = pcall(debug.info, 3, "sl")
+	if ok then return tostring(src) .. ":" .. tostring(line) end
+	return "?"
+end
 function Diag.push(tag, msg)
 	if not Diag.enabled then return end
 	Diag.events[#Diag.events + 1] = string.format("[%7.2f] %-6s %s", os.clock(), tostring(tag), tostring(msg))
@@ -3311,6 +3317,7 @@ do
 
 	local data = {}
 	local mode = 1
+	local ResumeCreate = false   -- a death in create mode re-enters it after respawn
 	local frame = 1
 	local paused = true
 	local back = false
@@ -3505,6 +3512,8 @@ do
 		local root = char:WaitForChild("HumanoidRootPart")
 		Humanoid, HRP, Char = hum, root, char -- Char last: the frame loops only run once everything is ready
 		hum.Died:Connect(function()
+			Diag.push("event", "humanoid died while mode=" .. tostring(mode))
+			if mode == 2 then ResumeCreate = true end
 			mode = 1
 			if #data > 0 then
 				table.remove(data, #data)
@@ -3750,6 +3759,7 @@ do
 
 	-- ---------------------------------------------------------------------------- inputs table
 	function inputs.Idle()
+		Diag.push("mode", "Idle <- " .. TASWhere())
 		EndTestWatcher()
 		mode, frame = 1, 1
 		anchor(false)
@@ -3759,6 +3769,7 @@ do
 	end
 
 	function inputs.Create(force)
+		Diag.push("mode", "Create(force=" .. tostring(force) .. ") <- " .. TASWhere())
 		EndTestWatcher()
 		if DoubleInput() and not force then return end
 		frame = #data
@@ -3773,6 +3784,7 @@ do
 	end
 
 	function inputs.Test()
+		Diag.push("mode", "Test <- " .. TASWhere())
 		EndTestWatcher()
 		if DoubleInput() then return end
 
@@ -4054,6 +4066,15 @@ do
 
 	function Core.CharLoad(char) -- called for every character the player gets
 		charload(char)
+		if ResumeCreate then
+			ResumeCreate = false
+			task.spawn(function()
+				task.wait(0.8)
+				Diag.push("mode", "resuming create after respawn")
+				pcall(inputs.Create, true)
+				pcall(SetStatus, "Respawned - back in create mode")
+			end)
+		end
 	end
 
 	-- ---------------------------------------------------------------------------- start
@@ -4403,6 +4424,7 @@ do
 			}, "\n")
 		end
 		Diag.text = DebugText   -- the menu (Menu > Settings) reuses this builder
+		Diag.mobileRoot = (MobileUI and MobileUI.Parent) or nil
 		Diag.sample = function()
 			local hum, root, cname = "MISSING", "MISSING", "nil"
 			pcall(function()
@@ -5106,6 +5128,7 @@ do
 					end
 				end
 				pcall(function() walk(Gui, 0, "") end)
+				pcall(function() if Diag.mobileRoot then walk(Diag.mobileRoot, 0, "[mobile] ") end end)
 				return table.concat(lines, "\n")
 			end
 
@@ -5124,10 +5147,31 @@ do
 					end
 				end)
 				local caps = {}
-				for _, fn in ipairs({ "writefile", "readfile", "isfile", "isfolder", "makefolder",
-					"httpget", "getgc", "hookmetamethod", "hookfunction", "gethui", "setthreadidentity",
-					"keypress", "mouse1press", "mousemoveabs", "mousemoverel", "isrbxactive" }) do
-					caps[#caps + 1] = fn .. "=" .. tostring(type(_G[fn]))
+				local probes = {
+					writefile = function() return writefile end,
+					readfile = function() return readfile end,
+					isfile = function() return isfile end,
+					isfolder = function() return isfolder end,
+					makefolder = function() return makefolder end,
+					listfiles = function() return listfiles end,
+					delfile = function() return delfile end,
+					httpget = function() return httpget end,
+					getgc = function() return getgc end,
+					hookmetamethod = function() return hookmetamethod end,
+					hookfunction = function() return hookfunction end,
+					gethui = function() return gethui end,
+					setthreadidentity = function() return setthreadidentity end,
+					keypress = function() return keypress end,
+					keyrelease = function() return keyrelease end,
+					mouse1press = function() return mouse1press end,
+					mousemoveabs = function() return mousemoveabs end,
+					mousemoverel = function() return mousemoverel end,
+					isrbxactive = function() return isrbxactive end,
+					setclipboard = function() return setclipboard end,
+				}
+				for name, get in pairs(probes) do
+					local okP, v = pcall(get)
+					caps[#caps + 1] = name .. "=" .. (okP and type(v) or "err")
 				end
 				local report = table.concat({
 					"HappaTAS diagnostics report",
