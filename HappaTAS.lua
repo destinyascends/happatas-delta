@@ -22,6 +22,11 @@
 		r13 original create buttons forced at load (retried), pad always active
 		r12 original create buttons forced visible: ancestors, ScreenGui and re-parented into Gui
 		r11 pad always visible, parented to the ScreenGui, inert outside create mode
+		r26 dying in create mode also clears the create buttons (the Died handler skipped SyncMobile)
+		r25 animation bridge calls are pcall'd (one bad game rig can no longer abort a mode switch or playback)
+		r24 idle and test also always reach SyncMobile (a single-frame tape no longer breaks Test)
+		r23 create mode always reaches SyncMobile (a throwing bridge call no longer hides the buttons)
+		r22 diagnostics export walks Folders (the mobile tree was invisible to it) and reports touch/gui state
 		r10 forced create pad beside the mode row (never rendered - superseded)
 		r9  death no longer cancels create mode; mode changes are logged with their source line; executor probe fixed
 		r8  diagnostics mode: toggle in Menu > Settings, collects silently, export writes a report file
@@ -52,7 +57,7 @@
 ]]
 
 local VERSION = "V2.32"
-local BUILD = "2.32-r21 (2026-12-06)"
+local BUILD = "2.32-r26 (2026-12-06)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
@@ -3321,21 +3326,38 @@ do
 	local EMPTY_ANIM_FRAME = function()
 		return { Pose = 0, JumpTime = 0, Speed = 1, Anims = {} }
 	end
+	-- a game can hand us a rig or an Animator this engine cannot drive. One throwing engine call must not
+	-- abort a mode switch or a playback frame, so every call goes through pcall and the first failure of
+	-- each kind is remembered for the diagnostics export.
+	local bridgeErrs = {}
+	local function bridgeNote(name, err)
+		if not bridgeErrs[name] then
+			bridgeErrs[name] = true
+			Diag.lastErr = "anim bridge " .. name .. ": " .. tostring(err)
+		end
+	end
 	function Bridge.GetAnimation(startOfTAS)
 		local e = AnimEngine.current
 		if e then
-			local d = e.Get(startOfTAS)
-			if d then return d end
+			local ok, d = pcall(e.Get, e, startOfTAS)
+			if not ok then bridgeNote("Get", d) end
+			if ok and d then return d end
 		end
 		return EMPTY_ANIM_FRAME() -- keeps the saved frame layout valid on rigs we don't animate
 	end
 	function Bridge.SetAnimation(animData, anim, playbackSpeed, timeDifference)
 		local e = AnimEngine.current
-		if e and animData then e.Set(animData, anim, playbackSpeed, timeDifference) end
+		if e and animData then
+			local ok, err = pcall(e.Set, e, animData, anim, playbackSpeed, timeDifference)
+			if not ok then bridgeNote("Set", err) end
+		end
 	end
 	function Bridge.LockAnimations(lock)
 		local e = AnimEngine.current
-		if e then e.Lock(lock) end
+		if e then
+			local ok, err = pcall(e.Lock, e, lock)
+			if not ok then bridgeNote("Lock", err) end
+		end
 	end
 end
 
@@ -3557,6 +3579,7 @@ do
 			end
 			Bridge.LockShiftlock(false) -- the original left shiftlock blocked if you died while testing
 			Bridge.LockAnimations(false)
+			if SyncMobile then SyncMobile() end -- dying leaves create mode: the create buttons go with it
 		end)
 	end
 
@@ -3799,9 +3822,13 @@ do
 		Diag.push("mode", "Idle <- " .. TASWhere())
 		EndTestWatcher()
 		mode, frame = 1, 1
-		anchor(false)
-		Bridge.LockShiftlock(false)
-		Bridge.LockAnimations(false)
+		-- same rule as Create: a bridge call that throws in one game must not skip SyncMobile
+		local ok1, err1 = pcall(anchor, false)
+		local ok2, err2 = pcall(Bridge.LockShiftlock, false)
+		local ok3, err3 = pcall(Bridge.LockAnimations, false)
+		if not (ok1 and ok2 and ok3) then
+			Diag.lastErr = "Idle: " .. tostring(err1 or err2 or err3)
+		end
 		SyncMobile()
 	end
 
@@ -3813,10 +3840,16 @@ do
 		mode = 2
 		paused = true
 		LookAround = false
-		LoadFrame(data[#data], false, true)
-		anchor(true)
-		Bridge.LockShiftlock(false)
-		Bridge.LockAnimations(true)
+		-- every call below reaches into the character or the PlayerModule, and those differ from game to
+		-- game. Any one of them throwing used to abort this function before SyncMobile(), which is why the
+		-- create buttons could stay hidden while the mode itself was fine.
+		local ok1, err1 = pcall(LoadFrame, data[#data], false, true)
+		local ok2, err2 = pcall(anchor, true)
+		local ok3, err3 = pcall(Bridge.LockShiftlock, false)
+		local ok4, err4 = pcall(Bridge.LockAnimations, true)
+		if not (ok1 and ok2 and ok3 and ok4) then
+			Diag.lastErr = "Create: " .. tostring(err1 or err2 or err3 or err4)
+		end
 		SyncMobile()
 	end
 
@@ -3826,19 +3859,26 @@ do
 		if DoubleInput() then return end
 
 		local speed = GetSetting("Playback Speed")
-		if GetSetting("Restart When Testing") ~= 0 then -- (a NumberValue is always truthy in Lua, so the original always restarted; 0 now really turns it off)
-			frame = (speed > 0) and 1 or #data - 1
-			TestingTimer = (speed > 0) and 0 or data[#data - 1].TotalTime
-			if speed > 0 and data[frame].Anim then
-				Bridge.SetAnimation(data[frame].Anim, data[frame].Anim.Anims, speed)
+		-- (a NumberValue is always truthy in Lua, so the original always restarted; 0 now really turns it off)
+		local okS, errS = pcall(function()
+			if GetSetting("Restart When Testing") ~= 0 then
+				frame = (speed > 0) and 1 or #data - 1
+				TestingTimer = (speed > 0) and 0 or ((#data > 1 and data[#data - 1].TotalTime) or 0)
+				if speed > 0 and data[frame] and data[frame].Anim then
+					Bridge.SetAnimation(data[frame].Anim, data[frame].Anim.Anims, speed)
+				end
+			else
+				TestingTimer = (data[frame] and data[frame].TotalTime) or 0
 			end
-		else
-			TestingTimer = data[frame].TotalTime
+		end)
+		-- same rule as Create: nothing may stop the tape from starting or leave the UI in create layout
+		local ok1, err1 = pcall(anchor, false)
+		local ok2, err2 = pcall(Bridge.LockShiftlock, true)
+		local ok3, err3 = pcall(Bridge.LockAnimations, "ReplayAnimationsOnly")
+		local ok4, err4 = pcall(function() if speed > 0 then InputSys.ReplayBegin(data, frame) end end) -- (inputs are not replayed when playing backwards)
+		if not (okS and ok1 and ok2 and ok3 and ok4) then
+			Diag.lastErr = "Test: " .. tostring(errS or err1 or err2 or err3 or err4)
 		end
-		anchor(false)
-		Bridge.LockShiftlock(true)
-		Bridge.LockAnimations("ReplayAnimationsOnly")
-		if speed > 0 then InputSys.ReplayBegin(data, frame) end -- (inputs are not replayed when playing backwards)
 		mode = 3
 		SyncMobile()
 	end
@@ -5154,12 +5194,17 @@ do
 			function Diag.uiDump()
 				local lines = {}
 				local function walk(inst, depth, path)
-					if depth > 3 or #lines > 220 then return end
+					if depth > 5 or #lines > 300 then return end
 					for _, ch in ipairs(inst:GetChildren()) do
 						if ch:IsA("GuiObject") then
 							local sz = ch.AbsoluteSize
 							lines[#lines + 1] = string.format("%s%s (%s) vis=%s size=%dx%d",
 								path, ch.Name, ch.ClassName, tostring(ch.Visible), sz.X, sz.Y)
+							walk(ch, depth + 1, path .. "  ")
+						elseif ch:IsA("Folder") or ch:IsA("LayerCollector") then
+							-- most of the mobile tree hangs under Folders; skipping them was why the export
+							-- never showed the create buttons or the mode buttons at all
+							lines[#lines + 1] = string.format("%s%s (%s)", path, ch.Name, ch.ClassName)
 							walk(ch, depth + 1, path .. "  ")
 						end
 					end
@@ -5221,6 +5266,9 @@ do
 					"executor: " .. table.concat(caps, " "),
 					"settings: " .. table.concat(settings, " "),
 					"state: " .. ((Diag.sample and Diag.sample()) or "?"),
+					"input: touch=" .. tostring(uis.TouchEnabled) .. " keyboard=" .. tostring(uis.KeyboardEnabled)
+						.. " guiParent=" .. tostring(Gui and Gui.Parent and Gui.Parent.Name)
+						.. " guiEnabled=" .. tostring(Gui and Gui.Enabled),
 					"last error: " .. ((Diag.lastErr ~= "" and Diag.lastErr) or "-"),
 					"",
 					"--- ui ---",
