@@ -10,21 +10,31 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/destinyascends/happat
 ```
 
 The URL always serves the current build. The first line printed in-game is the build string
-(`HappaTAS 2.32-r7 (2026-12-06)`), so you can tell whether a saved entry is stale.
+(`HappaTAS 2.32-r8 (2026-12-06)`), so you can tell whether a saved entry is stale.
 
 ## Versioned copies
 
-Every release is also kept under `versions/`, e.g.
-`.../main/versions/HappaTAS-2.32-r7.lua`, so a known-good build can be pinned.
+Every release is kept under `versions/`, e.g. `.../main/versions/HappaTAS-2.32-r8.lua`.
+
+## Diagnostics
+
+Menu > Settings has a **DIAGNOSTICS** box:
+
+- **mode: ON/OFF** - while on, the script silently collects state samples, its own log lines and a
+  GUI dump. Nothing is written until you press export.
+- **export report** - writes a text file to `<Delta>/HappaTAS/Diagnostics/<PlaceId>-<timestamp>.txt`
+  next to your TAS saves. The panel shows the exact path it wrote.
+- The report contains: build, place/job, executor capability table, every setting, a live state
+  sample, the last error, a UI tree dump (name/class/visible/size) and the event log.
 
 ## Controls
 
 Touch-driven: `1` idle, `2` create, `3` test. In create mode the pad exposes pause, look-around,
-frame stepping, return, delete and optimize. Menu → Settings holds the live **DIAGNOSTICS** panel
-(mode, frames, rig, HRP, zoom controller, last error).
+frame stepping, return, delete and optimize.
 
 ## Revisions
 
+- r8 - diagnostics mode with silent collection and an export button
 - r7 - diagnostics moved to Menu > Settings
 - r6 - on-screen diagnostics; mode switches can no longer lose the pad's buttons
 - r5 - zoom routed to the ZoomController; r3 behaviour restored

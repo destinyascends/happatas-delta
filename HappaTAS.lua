@@ -10,8 +10,9 @@
 		The absolute Delta folder is used when the executor lets the script see it, otherwise the
 		workspace-relative path is used; the startup line says which one is live.
 
-	Build 2.32-r7  (2026-12-06)
-		r7  diagnostics live in Menu > Settings (pad button removed from the reliance path)
+	Build 2.32-r8  (2026-12-06)
+		r8  diagnostics mode: toggle in Menu > Settings, collects silently, export writes a report file
+		r7  diagnostics live in Menu > Settings
 		r6  on-screen diagnostics panel (dbg button); mode switches no longer lose the pad on error
 		r1  Delta: absolute /storage/emulated/0/Delta/HappaTAS, startup path report
 		r2  mobile create controls follow the game mode (on-screen 2, keyboard 2, Return)
@@ -38,11 +39,22 @@
 ]]
 
 local VERSION = "V2.32"
-local BUILD = "2.32-r7 (2026-12-06)"
+local BUILD = "2.32-r8 (2026-12-06)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
-local Diag = { zoom = "not probed", lastErr = "" }
+local Diag = { zoom = "not probed", lastErr = "", enabled = false, events = {}, cap = 800, running = false }
+function Diag.push(tag, msg)
+	if not Diag.enabled then return end
+	Diag.events[#Diag.events + 1] = string.format("[%7.2f] %-6s %s", os.clock(), tostring(tag), tostring(msg))
+	if #Diag.events > Diag.cap then table.remove(Diag.events, 1) end
+end
+local function DiagSafe(...)
+	if not Diag.enabled then return end
+	local parts = {}
+	for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+	Diag.push("log", table.concat(parts, " "))
+end
 
 -- ------------------------------------------------------------------------------------------------ config
 local CONFIG = {
@@ -88,9 +100,11 @@ end
 
 local function log(...)
 	if CONFIG.Debug then print("[HappaTAS]", ...) end
+	DiagSafe(...)
 end
 local function warnf(...)
 	warn("[HappaTAS]", ...)
+	DiagSafe("WARN", ...)
 end
 
 -- ------------------------------------------------------------------------------------------------ janitor
@@ -4389,6 +4403,20 @@ do
 			}, "\n")
 		end
 		Diag.text = DebugText   -- the menu (Menu > Settings) reuses this builder
+		Diag.sample = function()
+			local hum, root, cname = "MISSING", "MISSING", "nil"
+			pcall(function()
+				local ch = game:GetService("Players").LocalPlayer.Character
+				if ch then
+					cname = ch.Name
+					local h = ch:FindFirstChildOfClass("Humanoid")
+					if h then hum = h.RigType.Name end
+					if ch:FindFirstChild("HumanoidRootPart") then root = "ok" end
+				end
+			end)
+			return string.format("mode=%d paused=%s frames=%d frame=%d rig=%s hrp=%s char=%s zoom=%s",
+				mode, tostring(paused), #data, frame, hum, root, cname, tostring(Diag.zoom))
+		end
 		on(MobileUI.MobileModes.DebugMobile.MouseButton1Click, function()
 			DebugOn = not DebugOn
 			MobileUI.DebugPanel.Visible = DebugOn
@@ -4982,12 +5010,11 @@ do
 		on(menu.HelpToggle.MouseButton1Click, function() tab("Help") end)
 		on(menu.MoreToggle.MouseButton1Click, function() tab("More") end)
 
-		-- ===== r7: diagnostics live in Menu > Settings =====
-		-- the pad button is not always reachable (some layouts hide the mode row), the menu always is.
+		-- ===== r8: diagnostics mode (toggle + export) in Menu > Settings =====
 		do
 			local box = Instance.new("Frame")
 			box.Name = "TASDiagnostics"
-			box.Size = UDim2.new(1, 0, 0, 170)
+			box.Size = UDim2.new(1, 0, 0, 146)
 			box.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
 			box.BackgroundTransparency = 0.45
 			box.BorderSizePixel = 0
@@ -4995,6 +5022,7 @@ do
 			local corner = Instance.new("UICorner")
 			corner.CornerRadius = UDim.new(0, 6)
 			corner.Parent = box
+
 			local title = Instance.new("TextLabel")
 			title.BackgroundTransparency = 1
 			title.Position = UDim2.new(0, 10, 0, 4)
@@ -5005,30 +5033,156 @@ do
 			title.TextColor3 = Color3.fromRGB(255, 235, 150)
 			title.Text = "DIAGNOSTICS"
 			title.Parent = box
+
+			local toggle = Instance.new("TextButton")
+			toggle.Name = "Toggle"
+			toggle.Position = UDim2.new(0, 10, 0, 28)
+			toggle.Size = UDim2.new(0.55, -12, 0, 34)
+			toggle.Font = Enum.Font.Code
+			toggle.TextSize = 15
+			toggle.TextColor3 = Color3.fromRGB(255, 255, 255)
+			toggle.Text = "mode: OFF"
+			toggle.Parent = box
+			local c1 = Instance.new("UICorner"); c1.CornerRadius = UDim.new(0, 5); c1.Parent = toggle
+
+			local export = Instance.new("TextButton")
+			export.Name = "Export"
+			export.Position = UDim2.new(0.55, 2, 0, 28)
+			export.Size = UDim2.new(0.45, -12, 0, 34)
+			export.Font = Enum.Font.Code
+			export.TextSize = 15
+			export.TextColor3 = Color3.fromRGB(255, 255, 255)
+			export.Text = "export report"
+			export.Parent = box
+			local c2 = Instance.new("UICorner"); c2.CornerRadius = UDim.new(0, 5); c2.Parent = export
+
 			local out = Instance.new("TextLabel")
 			out.Name = "Out"
 			out.BackgroundTransparency = 1
-			out.Position = UDim2.new(0, 10, 0, 26)
-			out.Size = UDim2.new(1, -20, 1, -32)
+			out.Position = UDim2.new(0, 10, 0, 68)
+			out.Size = UDim2.new(1, -20, 1, -74)
 			out.Font = Enum.Font.Code
-			out.TextSize = 14
+			out.TextSize = 13
 			out.TextXAlignment = Enum.TextXAlignment.Left
 			out.TextYAlignment = Enum.TextYAlignment.Top
 			out.TextWrapped = true
-			out.TextColor3 = Color3.fromRGB(210, 255, 210)
-			out.Text = "waiting..."
+			out.TextColor3 = Color3.fromRGB(200, 230, 255)
+			out.Text = "off - nothing is collected while off"
 			out.Parent = box
 			box.Parent = menu.SettingsFrame
 
-			task.spawn(function()
-				while true do
-					task.wait(0.5)
-					if menu.SettingsFrame.Visible and Diag.text then
-						local okTxt, txt = pcall(Diag.text)
-						pcall(function() out.Text = okTxt and txt or ("diag error: " .. tostring(txt)) end)
+			local function refreshButtons()
+				toggle.Text = "mode: " .. (Diag.enabled and "ON (collecting)" or "OFF")
+				toggle.BackgroundColor3 = Diag.enabled and Color3.fromRGB(40, 120, 60) or Color3.fromRGB(55, 55, 55)
+				export.BackgroundColor3 = Diag.enabled and Color3.fromRGB(65, 90, 145) or Color3.fromRGB(40, 40, 40)
+				export.TextColor3 = Diag.enabled and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(130, 130, 130)
+			end
+
+			function Diag.start()
+				if Diag.running then return end
+				Diag.running = true
+				task.spawn(function()
+					while Diag.enabled do
+						pcall(function()
+							Diag.push("state", (Diag.sample and Diag.sample()) or "no sample")
+						end)
+						task.wait(1)
+					end
+					Diag.running = false
+				end)
+			end
+
+			function Diag.uiDump()
+				local lines = {}
+				local function walk(inst, depth, path)
+					if depth > 3 or #lines > 220 then return end
+					for _, ch in ipairs(inst:GetChildren()) do
+						if ch:IsA("GuiObject") then
+							local sz = ch.AbsoluteSize
+							lines[#lines + 1] = string.format("%s%s (%s) vis=%s size=%dx%d",
+								path, ch.Name, ch.ClassName, tostring(ch.Visible), sz.X, sz.Y)
+							walk(ch, depth + 1, path .. "  ")
+						end
 					end
 				end
+				pcall(function() walk(Gui, 0, "") end)
+				return table.concat(lines, "\n")
+			end
+
+			function Diag.export()
+				if not Diag.enabled then return nil, "diagnostics are off" end
+				local store = (type(Store) == "table") and Store or nil
+				if not store or not store.Ready then return nil, "file functions unavailable" end
+				local dir = store.RootPath .. "/Diagnostics"
+				pcall(function() if not isfolder(dir) then makefolder(dir) end end)
+				local stamp = os.date("%Y%m%d-%H%M%S")
+				local path = string.format("%s/%s-%s.txt", dir, tostring(game.PlaceId), stamp)
+				local settings = {}
+				pcall(function()
+					for _, v in ipairs(SettingValues:GetChildren()) do
+						settings[#settings + 1] = string.format("%s=%s", v.Name, tostring(v.Value))
+					end
+				end)
+				local caps = {}
+				for _, fn in ipairs({ "writefile", "readfile", "isfile", "isfolder", "makefolder",
+					"httpget", "getgc", "hookmetamethod", "hookfunction", "gethui", "setthreadidentity",
+					"keypress", "mouse1press", "mousemoveabs", "mousemoverel", "isrbxactive" }) do
+					caps[#caps + 1] = fn .. "=" .. tostring(type(_G[fn]))
+				end
+				local report = table.concat({
+					"HappaTAS diagnostics report",
+					"build: " .. tostring(BUILD),
+					"exported: " .. os.date("%Y-%m-%d %H:%M:%S"),
+					"place: " .. tostring(game.PlaceId) .. " (" .. tostring(game.Name) .. ")",
+					"job: " .. tostring(game.JobId),
+					"root: " .. tostring((type(Store) == "table" and Store.RootPath) or "?"),
+					"",
+					"executor: " .. table.concat(caps, " "),
+					"settings: " .. table.concat(settings, " "),
+					"state: " .. ((Diag.sample and Diag.sample()) or "?"),
+					"last error: " .. ((Diag.lastErr ~= "" and Diag.lastErr) or "-"),
+					"",
+					"--- ui ---",
+					Diag.uiDump(),
+					"",
+					"--- events (" .. tostring(#Diag.events) .. ") ---",
+					table.concat(Diag.events, "\n"),
+				}, "\n")
+				local ok, err = pcall(writefile, path, report)
+				if not ok then return nil, tostring(err) end
+				return path
+			end
+
+			toggle.MouseButton1Click:Connect(function()
+				Diag.enabled = not Diag.enabled
+				if Diag.enabled then
+					Diag.events = {}
+					Diag.push("diag", "collection started")
+					Diag.start()
+					out.Text = "collecting... press export when the bug happens"
+				else
+					Diag.push("diag", "collection stopped")
+					out.Text = "off - last run kept " .. tostring(#Diag.events) .. " events"
+				end
+				refreshButtons()
 			end)
+
+			export.MouseButton1Click:Connect(function()
+				if not Diag.enabled then
+					out.Text = "turn diagnostics on first"
+					return
+				end
+				local ok, savedPath, reason = pcall(Diag.export)
+				if not ok then
+					out.Text = "export error: " .. tostring(savedPath)
+				elseif savedPath then
+					out.Text = "saved: " .. tostring(savedPath)
+				else
+					out.Text = "export failed: " .. tostring(reason)
+				end
+			end)
+
+			refreshButtons()
 		end
 
 		on(MoreFrame.List["1Model"].MouseButton1Click, function()
