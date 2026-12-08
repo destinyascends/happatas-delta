@@ -10,7 +10,9 @@
 		The absolute Delta folder is used when the executor lets the script see it, otherwise the
 		workspace-relative path is used; the startup line says which one is live.
 
-	Build 2.32-r21 (2026-12-06)
+	Build 2.32-r27 (2026-12-08)
+		r27 the Menu > Settings diagnostics box is gone (the dbg button keeps working); zoom no
+			longer writes Player.CameraMaxZoomDistance, which clamped zoom-out for the whole session
 		r21 removed the forced pad and every auto-reopen; create UI behaves as the original
 		r20 zoom uses the real PlayerModule API (BaseCamera subject distance, else ZoomController.SetZoomParameters, else Player bounds)
 		r19 pad restored to the top-right position
@@ -57,7 +59,7 @@
 ]]
 
 local VERSION = "V2.32"
-local BUILD = "2.32-r26 (2026-12-06)"
+local BUILD = "2.32-r27 (2026-12-08)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
@@ -2273,16 +2275,15 @@ do
 			local ok = pcall(zc.SetZoomParameters, zc, zoom, 0)
 			if ok then
 				Diag.zoom = "zoom-controller"
-				if static and type(zc.ReleaseSpring) == "function" then pcall(zc.ReleaseSpring, zc) end
+				-- delta 0 parks the spring; it has to be let go or the goal is never reached
+				if type(zc.ReleaseSpring) == "function" then pcall(zc.ReleaseSpring, zc) end
 				return
 			end
 		end
-		if LocalPlayer then
-			local ok = pcall(function()
-				LocalPlayer.CameraMaxZoomDistance = math.max(zoom, LocalPlayer.CameraMinZoomDistance)
-			end)
-			Diag.zoom = ok and "player-bounds" or "none"
-		end
+		-- nothing in the engine exposes the distance here. Deliberately left alone: writing
+		-- Player.CameraMaxZoomDistance used to clamp the player for the rest of the session, so
+		-- once a create-mode frame set it, zooming out never came back even after leaving create
+		Diag.zoom = "none"
 	end
 
 	function Bridge.IsShiftlocked() -- true when shiftlock is currently on
@@ -5108,211 +5109,6 @@ do
 		on(menu.SavesToggle.MouseButton1Click, function() tab("Saves") end)
 		on(menu.HelpToggle.MouseButton1Click, function() tab("Help") end)
 		on(menu.MoreToggle.MouseButton1Click, function() tab("More") end)
-
-		-- ===== r8: diagnostics mode (toggle + export) in Menu > Settings =====
-		do
-			local box = Instance.new("Frame")
-			box.Name = "TASDiagnostics"
-			box.Size = UDim2.new(1, 0, 0, 146)
-			box.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-			box.BackgroundTransparency = 0.45
-			box.BorderSizePixel = 0
-			box.LayoutOrder = 999
-			local corner = Instance.new("UICorner")
-			corner.CornerRadius = UDim.new(0, 6)
-			corner.Parent = box
-
-			local title = Instance.new("TextLabel")
-			title.BackgroundTransparency = 1
-			title.Position = UDim2.new(0, 10, 0, 4)
-			title.Size = UDim2.new(1, -20, 0, 20)
-			title.Font = Enum.Font.Code
-			title.TextSize = 15
-			title.TextXAlignment = Enum.TextXAlignment.Left
-			title.TextColor3 = Color3.fromRGB(255, 235, 150)
-			title.Text = "DIAGNOSTICS"
-			title.Parent = box
-
-			local toggle = Instance.new("TextButton")
-			toggle.Name = "Toggle"
-			toggle.Position = UDim2.new(0, 10, 0, 28)
-			toggle.Size = UDim2.new(0.55, -12, 0, 34)
-			toggle.Font = Enum.Font.Code
-			toggle.TextSize = 15
-			toggle.TextColor3 = Color3.fromRGB(255, 255, 255)
-			toggle.Text = "mode: OFF"
-			toggle.Parent = box
-			local c1 = Instance.new("UICorner"); c1.CornerRadius = UDim.new(0, 5); c1.Parent = toggle
-
-			local export = Instance.new("TextButton")
-			export.Name = "Export"
-			export.Position = UDim2.new(0.55, 2, 0, 28)
-			export.Size = UDim2.new(0.45, -12, 0, 34)
-			export.Font = Enum.Font.Code
-			export.TextSize = 15
-			export.TextColor3 = Color3.fromRGB(255, 255, 255)
-			export.Text = "export report"
-			export.Parent = box
-			local c2 = Instance.new("UICorner"); c2.CornerRadius = UDim.new(0, 5); c2.Parent = export
-
-			local out = Instance.new("TextLabel")
-			out.Name = "Out"
-			out.BackgroundTransparency = 1
-			out.Position = UDim2.new(0, 10, 0, 68)
-			out.Size = UDim2.new(1, -20, 1, -74)
-			out.Font = Enum.Font.Code
-			out.TextSize = 13
-			out.TextXAlignment = Enum.TextXAlignment.Left
-			out.TextYAlignment = Enum.TextYAlignment.Top
-			out.TextWrapped = true
-			out.TextColor3 = Color3.fromRGB(200, 230, 255)
-			out.Text = "off - nothing is collected while off"
-			out.Parent = box
-			box.Parent = menu.SettingsFrame
-
-			local function refreshButtons()
-				toggle.Text = "mode: " .. (Diag.enabled and "ON (collecting)" or "OFF")
-				toggle.BackgroundColor3 = Diag.enabled and Color3.fromRGB(40, 120, 60) or Color3.fromRGB(55, 55, 55)
-				export.BackgroundColor3 = Diag.enabled and Color3.fromRGB(65, 90, 145) or Color3.fromRGB(40, 40, 40)
-				export.TextColor3 = Diag.enabled and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(130, 130, 130)
-			end
-
-			function Diag.start()
-				if Diag.running then return end
-				Diag.running = true
-				task.spawn(function()
-					while Diag.enabled do
-						pcall(function()
-							Diag.push("state", (Diag.sample and Diag.sample()) or "no sample")
-						end)
-						task.wait(1)
-					end
-					Diag.running = false
-				end)
-			end
-
-			function Diag.uiDump()
-				local lines = {}
-				local function walk(inst, depth, path)
-					if depth > 5 or #lines > 300 then return end
-					for _, ch in ipairs(inst:GetChildren()) do
-						if ch:IsA("GuiObject") then
-							local sz = ch.AbsoluteSize
-							lines[#lines + 1] = string.format("%s%s (%s) vis=%s size=%dx%d",
-								path, ch.Name, ch.ClassName, tostring(ch.Visible), sz.X, sz.Y)
-							walk(ch, depth + 1, path .. "  ")
-						elseif ch:IsA("Folder") or ch:IsA("LayerCollector") then
-							-- most of the mobile tree hangs under Folders; skipping them was why the export
-							-- never showed the create buttons or the mode buttons at all
-							lines[#lines + 1] = string.format("%s%s (%s)", path, ch.Name, ch.ClassName)
-							walk(ch, depth + 1, path .. "  ")
-						end
-					end
-				end
-				pcall(function() walk(Gui, 0, "") end)
-				pcall(function() if Diag.mobileRoot then walk(Diag.mobileRoot, 0, "[mobile] ") end end)
-				return table.concat(lines, "\n")
-			end
-
-			function Diag.export()
-				if not Diag.enabled then return nil, "diagnostics are off" end
-				local store = (type(Store) == "table") and Store or nil
-				if not store or not store.Ready then return nil, "file functions unavailable" end
-				local dir = store.RootPath .. "/Diagnostics"
-				pcall(function() if not isfolder(dir) then makefolder(dir) end end)
-				local stamp = os.date("%Y%m%d-%H%M%S")
-				local path = string.format("%s/%s-%s.txt", dir, tostring(game.PlaceId), stamp)
-				local settings = {}
-				pcall(function()
-					for _, v in ipairs(SettingValues:GetChildren()) do
-						settings[#settings + 1] = string.format("%s=%s", v.Name, tostring(v.Value))
-					end
-				end)
-				local caps = {}
-				local probes = {
-					writefile = function() return writefile end,
-					readfile = function() return readfile end,
-					isfile = function() return isfile end,
-					isfolder = function() return isfolder end,
-					makefolder = function() return makefolder end,
-					listfiles = function() return listfiles end,
-					delfile = function() return delfile end,
-					httpget = function() return httpget end,
-					getgc = function() return getgc end,
-					hookmetamethod = function() return hookmetamethod end,
-					hookfunction = function() return hookfunction end,
-					gethui = function() return gethui end,
-					setthreadidentity = function() return setthreadidentity end,
-					keypress = function() return keypress end,
-					keyrelease = function() return keyrelease end,
-					mouse1press = function() return mouse1press end,
-					mousemoveabs = function() return mousemoveabs end,
-					mousemoverel = function() return mousemoverel end,
-					isrbxactive = function() return isrbxactive end,
-					setclipboard = function() return setclipboard end,
-				}
-				for name, get in pairs(probes) do
-					local okP, v = pcall(get)
-					caps[#caps + 1] = name .. "=" .. (okP and type(v) or "err")
-				end
-				local report = table.concat({
-					"HappaTAS diagnostics report",
-					"build: " .. tostring(BUILD),
-					"exported: " .. os.date("%Y-%m-%d %H:%M:%S"),
-					"place: " .. tostring(game.PlaceId) .. " (" .. tostring(game.Name) .. ")",
-					"job: " .. tostring(game.JobId),
-					"root: " .. tostring((type(Store) == "table" and Store.RootPath) or "?"),
-					"",
-					"executor: " .. table.concat(caps, " "),
-					"settings: " .. table.concat(settings, " "),
-					"state: " .. ((Diag.sample and Diag.sample()) or "?"),
-					"input: touch=" .. tostring(uis.TouchEnabled) .. " keyboard=" .. tostring(uis.KeyboardEnabled)
-						.. " guiParent=" .. tostring(Gui and Gui.Parent and Gui.Parent.Name)
-						.. " guiEnabled=" .. tostring(Gui and Gui.Enabled),
-					"last error: " .. ((Diag.lastErr ~= "" and Diag.lastErr) or "-"),
-					"",
-					"--- ui ---",
-					Diag.uiDump(),
-					"",
-					"--- events (" .. tostring(#Diag.events) .. ") ---",
-					table.concat(Diag.events, "\n"),
-				}, "\n")
-				local ok, err = pcall(writefile, path, report)
-				if not ok then return nil, tostring(err) end
-				return path
-			end
-
-			toggle.MouseButton1Click:Connect(function()
-				Diag.enabled = not Diag.enabled
-				if Diag.enabled then
-					Diag.events = {}
-					Diag.push("diag", "collection started")
-					Diag.start()
-					out.Text = "collecting... press export when the bug happens"
-				else
-					Diag.push("diag", "collection stopped")
-					out.Text = "off - last run kept " .. tostring(#Diag.events) .. " events"
-				end
-				refreshButtons()
-			end)
-
-			export.MouseButton1Click:Connect(function()
-				if not Diag.enabled then
-					out.Text = "turn diagnostics on first"
-					return
-				end
-				local ok, savedPath, reason = pcall(Diag.export)
-				if not ok then
-					out.Text = "export error: " .. tostring(savedPath)
-				elseif savedPath then
-					out.Text = "saved: " .. tostring(savedPath)
-				else
-					out.Text = "export failed: " .. tostring(reason)
-				end
-			end)
-
-			refreshButtons()
-		end
 
 		on(MoreFrame.List["1Model"].MouseButton1Click, function()
 			if onUnload then onUnload() end
