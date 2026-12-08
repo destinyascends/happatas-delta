@@ -20,15 +20,11 @@ Every release is kept under `versions/`, e.g. `.../main/versions/HappaTAS-2.32-r
 
 ## Diagnostics
 
-Menu > Settings has a **DIAGNOSTICS** box:
+The mobile row has a **dbg** button beside the 1/2/3 modes. It toggles a live readout: build string,
+character state and which camera path the zoom is using. Display only, nothing is written.
 
-- **mode: ON/OFF** - while on, the script silently collects state samples, its own log lines and a
-  GUI dump. Nothing is written until you press export.
-- **export report** - writes a text file to `HappaTAS/Diagnostics/<PlaceId>-<timestamp>.txt` inside the
-  same workspace
-  next to your TAS saves. The panel shows the exact path it wrote.
-- The report contains: build, place/job, executor capability table, every setting, a live state
-  sample, the last error, a UI tree dump (name/class/visible/size) and the event log.
+r8-r26 also had a **DIAGNOSTICS** box in Menu > Settings with a silent collector and a report export.
+r27 removed that box; the dbg button is the diagnostics now.
 
 ## Controls
 
@@ -37,6 +33,8 @@ frame stepping, return, delete and optimize.
 
 ## Revisions
 
+- r27 - Settings diagnostics box removed (the dbg button keeps the live panel); zoom no longer writes
+        Player.CameraMaxZoomDistance, the clamp that kept zoom-out dead after create mode
 - r8 - diagnostics mode with silent collection and an export button
 - r7 - diagnostics moved to Menu > Settings
 - r6 - on-screen diagnostics; mode switches can no longer lose the pad's buttons
