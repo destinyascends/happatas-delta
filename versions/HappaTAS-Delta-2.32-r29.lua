@@ -2217,7 +2217,7 @@ do
 		local ok2, cams = pcall(function() return mod:GetCameras() end)
 		if not ok2 or type(cams) ~= "table" then return nil end
 		cameras = cams
-		applyPatches(pm)
+		pcall(applyPatches, pm) -- a game that fights the wrapping must not cost us the camera
 		return cameras
 	end
 
