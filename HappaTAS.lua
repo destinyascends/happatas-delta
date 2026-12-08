@@ -22,6 +22,7 @@
 		r13 original create buttons forced at load (retried), pad always active
 		r12 original create buttons forced visible: ancestors, ScreenGui and re-parented into Gui
 		r11 pad always visible, parented to the ScreenGui, inert outside create mode
+		r28 replay pins the root with an AlignOrientation (Tasability-R's hold) so physics cannot rotate the pose away
 		r27 zoom drives every ZoomController found in the heap (Tasability-R's approach) with the PlayerModule path as fallback
 		r26 dying in create mode also clears the create buttons (the Died handler skipped SyncMobile)
 		r25 animation bridge calls are pcall'd (one bad game rig can no longer abort a mode switch or playback)
@@ -58,7 +59,7 @@
 ]]
 
 local VERSION = "V2.32"
-local BUILD = "2.32-r27 (2026-12-08)"
+local BUILD = "2.32-r28 (2026-12-09)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
@@ -2331,7 +2332,65 @@ do
 		end
 	end
 
-	function Bridge.IsShiftlocked() -- true when shiftlock is currently on
+		-- Tasability-R pins the replay pose with an AlignOrientation on the root: the frame write sets where
+	-- the rig is, the constraint stops physics torque from rotating it away before the next sample.
+	local rootHold = nil
+
+	function Bridge.HoldRoot(cf)
+		if not HRP or not cf then return end
+		if not rootHold then
+			local att = Instance.new("Attachment")
+			att.Name = "TASHoldAtt"
+			att.Parent = HRP
+			local lock = Instance.new("AlignOrientation")
+			lock.Name = "TASHoldLock"
+			lock.Mode = Enum.OrientationAlignmentMode.OneAttachment
+			lock.AlignType = Enum.AlignType.AllAxes
+			lock.RigidityEnabled = true
+			lock.Attachment0 = att
+			lock.Parent = HRP
+			rootHold = {att = att, lock = lock}
+		end
+		rootHold.att.CFrame = CFrame.identity
+		rootHold.lock.CFrame = cf - cf.Position
+		rootHold.lock.Enabled = true
+		HRP.AssemblyAngularVelocity = Vector3.zero
+	end
+
+	-- Tasability-R eats stray clicks during playback with a full-screen invisible frame; without it a
+	-- tap on the game while a tape runs can move the rig between samples.
+	local blockGui, blockFrame = nil, nil
+
+	function Bridge.BlockInputs(on)
+		if on and not blockGui then
+			blockGui = Instance.new("ScreenGui")
+			blockGui.Name = "TASBlockInputs"
+			blockGui.ResetOnSpawn = false
+			blockGui.IgnoreGuiInset = true
+			blockGui.DisplayOrder = 100000
+			local ok = pcall(function() blockGui.Parent = svc("CoreGui") end)
+			if not ok or not blockGui.Parent then
+				pcall(function() blockGui.Parent = LocalPlayer:FindFirstChildOfClass("PlayerGui") end)
+			end
+			blockFrame = Instance.new("Frame")
+			blockFrame.Name = "Blocker"
+			blockFrame.Size = UDim2.new(1, 0, 1, 0)
+			blockFrame.BackgroundTransparency = 1
+			blockFrame.Active = true
+			blockFrame.Parent = blockGui
+		end
+		if blockGui then blockGui.Enabled = on and true or false end
+	end
+
+	function Bridge.ReleaseRootHold()
+		if rootHold then
+			pcall(function() rootHold.lock:Destroy() end)
+			pcall(function() rootHold.att:Destroy() end)
+			rootHold = nil
+		end
+	end
+
+function Bridge.IsShiftlocked() -- true when shiftlock is currently on
 		local cams = resolve()
 		local ctrl = cams and cams.activeMouseLockController
 		if ctrl and type(ctrl.isMouseLocked) == "boolean" then return ctrl.isMouseLocked end
@@ -3866,8 +3925,10 @@ do
 	-- ---------------------------------------------------------------------------- inputs table
 	function inputs.Idle()
 		Diag.push("mode", "Idle <- " .. TASWhere())
+		pcall(Bridge.ReleaseRootHold)
 		EndTestWatcher()
 		mode, frame = 1, 1
+		pcall(Bridge.BlockInputs, false)
 		-- same rule as Create: a bridge call that throws in one game must not skip SyncMobile
 		local ok1, err1 = pcall(anchor, false)
 		local ok2, err2 = pcall(Bridge.LockShiftlock, false)
@@ -3926,6 +3987,7 @@ do
 			Diag.lastErr = "Test: " .. tostring(errS or err1 or err2 or err3 or err4)
 		end
 		mode = 3
+		pcall(Bridge.BlockInputs, true)
 		SyncMobile()
 	end
 
@@ -4321,6 +4383,7 @@ do
 
 					if data[frame + 1].FrameTime > .1 then
 						HRP.CFrame = TableToCFrame(data[frame].Cframe)
+						Bridge.HoldRoot(HRP.CFrame)
 						UpdateCamera(data[frame])
 						Bridge.SetAnimation(data[frame].Anim, data[frame].Anim.Anims, 0)
 						return
@@ -4377,6 +4440,7 @@ do
 				-- when the run is over
 			elseif mode == 3 then
 				InputSys.ReplayEnd()
+				pcall(Bridge.BlockInputs, false)
 				mode, frame = 1, 1
 				Bridge.LockShiftlock(false)
 				Bridge.LockAnimations(false)
