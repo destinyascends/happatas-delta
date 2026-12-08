@@ -33,6 +33,11 @@ frame stepping, return, delete and optimize.
 
 ## Revisions
 
+- r29 - every camera probe is rawget/pcall-guarded. Games that ship HD Admin raise from `__index`
+        on any member a Signal connection does not own, and the heap scan that finds the
+        ZoomController touches every table, so one connection aborted the zoom lookup every two
+        seconds and took frame loading (and the animation replay behind it) down with it. Camera
+        work can no longer abort SetStats, UpdateCamera or LoadFrame
 - r28 - dbg panel now reports the rig (R6/R15), whether the TAS animate engine took over, and the
         camera/zoom path, so a broken zoom or animation can be diagnosed from the panel
 - r27 - Settings diagnostics box removed (the dbg button keeps the live panel); zoom no longer writes
