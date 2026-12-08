@@ -10,7 +10,8 @@
 		The absolute Delta folder is used when the executor lets the script see it, otherwise the
 		workspace-relative path is used; the startup line says which one is live.
 
-	Build 2.32-r27 (2026-12-08)
+	Build 2.32-r28 (2026-12-08)
+		r28 dbg panel reports the rig, whether the animate engine took over, and the camera path
 		r27 the Menu > Settings diagnostics box is gone (the dbg button keeps working); zoom no
 			longer writes Player.CameraMaxZoomDistance, which clamped zoom-out for the whole session
 		r21 removed the forced pad and every auto-reopen; create UI behaves as the original
@@ -59,7 +60,7 @@
 ]]
 
 local VERSION = "V2.32"
-local BUILD = "2.32-r27 (2026-12-08)"
+local BUILD = "2.32-r28 (2026-12-08)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
@@ -2286,6 +2287,20 @@ do
 		Diag.zoom = "none"
 	end
 
+	-- one line for the dbg panel: what the camera is and which zoom path the tool can reach
+	function Bridge.DescribeCamera()
+		local ok, line = pcall(function()
+			local cams = resolve()
+			local ctrl = cams and cams.activeCameraController
+			local cam = workspace.CurrentCamera
+			return string.format("cam %s  ctrl %s  zoompath %s",
+				cam and tostring(cam.CameraType and cam.CameraType.Name or cam.CameraType) or "none",
+				ctrl and tostring(ctrl.ClassName) or "no-player-module",
+				tostring(Diag.zoom))
+		end)
+		return ok and line or ("cam ? " .. tostring(line))
+	end
+
 	function Bridge.IsShiftlocked() -- true when shiftlock is currently on
 		local cams = resolve()
 		local ctrl = cams and cams.activeMouseLockController
@@ -3268,6 +3283,20 @@ do
 		if old and old.Parent then
 			pcall(function() old.Disabled = false end)
 		end
+	end
+
+	-- one line for the dbg panel: is the TAS-driven animate engine running, or is the game's
+	-- own Animate still in charge (R6 only supports the engine; R15 keeps the game's script)
+	function AnimEngine.Describe(char)
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local rig = hum and tostring(hum.RigType and hum.RigType.Name or hum.RigType) or "no-rig"
+		if AnimEngine.current then
+			local tracks = 0
+			pcall(function() tracks = #hum:GetPlayingAnimationTracks() end)
+			return string.format("anim engine  rig %s  tracks %d", rig, tracks)
+		end
+		return string.format("anim game-animate  rig %s%s", rig,
+			AnimEngine.disabledAnimate and "  (engine idled)" or "")
 	end
 
 	function AnimEngine.Attach(char)
@@ -4492,10 +4521,15 @@ do
 					if ch:FindFirstChild("HumanoidRootPart") then root = "ok" end
 				end
 			end)
+			local ch = game:GetService("Players").LocalPlayer.Character
+			local okA, animLine = pcall(AnimEngine.Describe, ch)
+			local okC, camLine = pcall(Bridge.DescribeCamera)
 			return table.concat({
 				"HappaTAS " .. tostring(BUILD),
 				string.format("mode %d  paused %s  frames %d  frame %d", mode, tostring(paused), #data, frame),
 				string.format("rig %s  HRP %s  char %s", hum, root, charName),
+				okA and animLine or ("anim ? " .. tostring(animLine)),
+				okC and camLine or ("cam ? " .. tostring(camLine)),
 				"zoom " .. tostring(Diag.zoom),
 				"place " .. tostring(game.PlaceId),
 				"err " .. ((Diag.lastErr ~= "" and Diag.lastErr) or "-"),
