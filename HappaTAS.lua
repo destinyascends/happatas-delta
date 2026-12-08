@@ -10,7 +10,11 @@
 		The absolute Delta folder is used when the executor lets the script see it, otherwise the
 		workspace-relative path is used; the startup line says which one is live.
 
-	Build 2.32-r29 (2026-12-08)
+	Build 2.32-r30 (2026-12-08)
+		r30 the tool is sealed off from the place it runs in: the primitives it is built on are
+			captured once at load, every callback and thread it registers runs inside a guard, and
+			a frame loader takes its character once -- so a game object that raises, a respawn in
+			the middle of a frame, or anything that rebinds a global can no longer stop it
 		r29 camera probing survives games and admin packs whose objects raise instead of returning
 			nil: HD Admin's Signal class throws from __index for any unknown member, and the heap
 			scan in resolveZoom tested every table in the game, so one Signal connection killed the
@@ -63,8 +67,21 @@
 	Credits: Happy_Liam / happa (HappaTAS), plusgiant5 (TASability), TestMicrowaveDinner (scripting help).
 ]]
 
+-- The primitives this file is built on, captured once, at load. A script that runs later can rebind
+-- a global under us (some admin packs do); a local copy means that changes nothing here. This is the
+-- whole of the tool's coupling to the place it runs in: everything below uses these locals, and the
+-- only state shared with the game is what the game hands us on purpose.
+local pcall, xpcall, rawget, rawequal = pcall, xpcall, rawget, rawequal
+local getmetatable, setmetatable = getmetatable, setmetatable
+local type, tostring, tonumber = type, tostring, tonumber
+local pairs, ipairs, next, select = pairs, ipairs, next, select
+local error, assert, unpack = error, assert, unpack
+local print, warn = print, warn
+local task, os, math, string, table, coroutine, debug = task, os, math, string, table, coroutine, debug
+local getgc, gethui, getgenv, getrenv, cloneref = getgc, gethui, getgenv, getrenv, cloneref
+
 local VERSION = "V2.32"
-local BUILD = "2.32-r29 (2026-12-08)"
+local BUILD = "2.32-r30 (2026-12-08)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
@@ -165,16 +182,55 @@ function Janitor.cleanup()
 	Janitor.items = {}
 end
 
+-- ================================================================================================
+--  GUARD  (nothing the game does can stop this tool)
+--  Every callback this file registers and every thread it starts runs through Guard.run. An error
+--  raised by a game object is counted, named once in the dbg panel, and the callback simply
+--  returns: the connection stays alive and the beat loops that drive recording, playback and the
+--  stats keep running. The tool owns no table the game can reach, so this is the only place where
+--  the two touch.
+-- ================================================================================================
+local Guard = { errors = 0, last = "", seen = {} }
+
+function Guard.where(fn)
+	local ok, line = pcall(debug.info, fn, "l")
+	if ok and type(line) == "number" then return "line " .. tostring(line) end
+	return "callback"
+end
+
+function Guard.run(name, fn, ...)
+	local ok, a, b, c = pcall(fn, ...)
+	if ok then return true, a, b, c end
+	Guard.errors = Guard.errors + 1
+	Guard.last = tostring(name)
+	if not Guard.seen[name] then
+		Guard.seen[name] = true
+		Diag.lastErr = tostring(name) .. ": " .. tostring(a)
+		print("[HappaTAS] guarded error in " .. tostring(name) .. ": " .. tostring(a))
+	end
+	return false, a
+end
+
+function Guard.wrap(name, fn)
+	return function(...) return Guard.run(name, fn, ...) end
+end
+
 -- connect + remember, so Unload() can disconnect everything
 local function on(signal, fn)
-	local c = signal:Connect(fn)
+	-- one name per handler, from where it was defined, so the panel can point at it
+	local wrapped = Guard.wrap(Guard.where(fn), fn)
+	local ok, c = pcall(signal.Connect, signal, wrapped)
+	if not ok then
+		Diag.lastErr = "connect: " .. tostring(c)
+		return nil
+	end
 	Janitor.add(c)
 	return c
 end
 
 -- run fn in its own thread and swallow nothing: errors still print, but never kill the caller
 local function spawn(fn, ...)
-	return task.spawn(fn, ...)
+	return task.spawn(Guard.wrap("thread " .. Guard.where(fn), fn), ...)
 end
 
 -- ------------------------------------------------------------------------------------------------ datatype shorthands (used by the generated UI data)
@@ -2223,7 +2279,7 @@ do
 
 	-- keeps trying in the background until the game's camera scripts are reachable
 	function Bridge.Init()
-		task.spawn(function()
+		spawn(function()
 			local t0 = os.clock()
 			while not Janitor.unloading and not resolve() and os.clock() - t0 < 120 do
 				task.wait(0.5)
@@ -2305,7 +2361,7 @@ do
 
 	function Bridge.RemoveZoomSpring()
 		springRemoved = true
-		task.spawn(function()
+		spawn(function()
 			RunService.Heartbeat:Wait()
 			springRemoved = false
 		end)
@@ -3306,7 +3362,7 @@ do
 			end
 		end)
 
-		task.spawn(function()
+		spawn(function()
 			while self.alive and Figure.Parent ~= nil do
 				task.wait(0.1)
 				if not self.alive then break end
@@ -3348,7 +3404,7 @@ do
 	function AnimEngine.Attach(char)
 		AnimEngine.Detach()
 		if not CONFIG.TakeOverAnimate then return end
-		task.spawn(function()
+		spawn(function()
 			local hum = char:WaitForChild("Humanoid", 10)
 			if not hum or Janitor.unloading then return end
 			if hum.RigType ~= Enum.HumanoidRigType.R6 then
@@ -3744,14 +3800,20 @@ do
 		-- a frame that is still being recorded has no position/state yet, there is nothing to load from it
 		if not FrameData.Cframe or not FrameData.State or not FrameData.Velocity then return end
 
+		-- take the character once, for this frame only: a respawn or a cleanup in the middle of a
+		-- frame must not leave half of it applied, and nothing below may touch a character that is
+		-- already gone (that is an index error on nil, not a TAS failure)
 		local c = p.Character
+		local hrp = c and c:FindFirstChild("HumanoidRootPart")
+		local hum = c and c:FindFirstChildOfClass("Humanoid")
+		if not c or not hrp or not hum then return end
 
 		if not unpausing then
-			if HRP.Anchored ~= (mode ~= 3) then
+			if hrp.Anchored ~= (mode ~= 3) then
 				anchor(mode ~= 3)
 			end
 
-			HRP.CFrame = TableToCFrame(FrameData.Cframe)
+			hrp.CFrame = TableToCFrame(FrameData.Cframe)
 			UpdateCamera(FrameData)
 
 		else -- when unpausing
@@ -3762,10 +3824,10 @@ do
 			anchor(false)
 		end
 
-		HRP.AssemblyLinearVelocity = TableToVector3(FrameData.Velocity.Linear)
-		HRP.AssemblyAngularVelocity = TableToVector3(FrameData.Velocity.Angular)
+		hrp.AssemblyLinearVelocity = TableToVector3(FrameData.Velocity.Linear)
+		hrp.AssemblyAngularVelocity = TableToVector3(FrameData.Velocity.Angular)
 
-		c.Humanoid:ChangeState(FrameData.State)
+		hum:ChangeState(FrameData.State)
 
 		-- Backtracking finds the most recent animation to play when going back frames
 		-- Since animations can be played multiple times in a row, it searches for the first occurance to match the AnimTime
@@ -3797,7 +3859,7 @@ do
 	end
 
 	function anchor(value)
-		HRP.Anchored = value
+		if HRP and HRP.Parent then HRP.Anchored = value end
 		Bridge.ShiftlockRotation(not value) -- so ur character doesnt look at camera when anchored
 	end
 
@@ -4232,7 +4294,7 @@ do
 		charload(char)
 		if ResumeCreate then
 			ResumeCreate = false
-			task.spawn(function()
+			spawn(function()
 				task.wait(0.8)
 				Diag.push("mode", "resuming create after respawn")
 				pcall(inputs.Create, true)
@@ -4589,7 +4651,8 @@ do
 				okC and camLine or ("cam ? " .. tostring(camLine)),
 				"zoom " .. tostring(Diag.zoom) .. "  write " .. tostring(Diag.zoomW),
 				"place " .. tostring(game.PlaceId),
-				"err " .. ((Diag.lastErr ~= "" and Diag.lastErr) or "-"),
+				"err " .. ((Diag.lastErr ~= "" and Diag.lastErr) or "-")
+					.. (Guard.errors > 0 and ("  (guarded " .. tostring(Guard.errors) .. " from " .. tostring(Guard.last) .. ")") or ""),
 			}, "\n")
 		end
 		Diag.text = DebugText   -- the menu (Menu > Settings) reuses this builder
@@ -4612,7 +4675,7 @@ do
 			DebugOn = not DebugOn
 			MobileUI.DebugPanel.Visible = DebugOn
 			if DebugOn then
-				task.spawn(function()
+				spawn(function()
 					while DebugOn do
 						pcall(function() MobileUI.DebugPanel.Text.Text = DebugText() end)
 						task.wait(0.4)
