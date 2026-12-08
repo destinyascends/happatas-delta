@@ -33,6 +33,8 @@ frame stepping, return, delete and optimize.
 
 ## Revisions
 
+- r28 - dbg panel now reports the rig (R6/R15), whether the TAS animate engine took over, and the
+        camera/zoom path, so a broken zoom or animation can be diagnosed from the panel
 - r27 - Settings diagnostics box removed (the dbg button keeps the live panel); zoom no longer writes
         Player.CameraMaxZoomDistance, the clamp that kept zoom-out dead after create mode
 - r8 - diagnostics mode with silent collection and an export button
