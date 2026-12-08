@@ -33,6 +33,12 @@ frame stepping, return, delete and optimize.
 
 ## Revisions
 
+- r30 - the tool is sealed off from the place it runs in. `pcall`, `rawget`, `type`, `task`, `os`
+        and the rest are captured once at load, so nothing that runs later can rebind them under
+        it. Every callback it connects and every thread it starts runs inside a guard: an error
+        from a game object is counted, named once in the dbg panel, and the handler returns
+        instead of taking the beat loop down with it. A frame loader takes its character once
+        per frame, so a respawn mid-frame cannot half-apply a frame
 - r29 - every camera probe is rawget/pcall-guarded. Games that ship HD Admin raise from `__index`
         on any member a Signal connection does not own, and the heap scan that finds the
         ZoomController touches every table, so one connection aborted the zoom lookup every two
