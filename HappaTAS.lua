@@ -10,18 +10,7 @@
 		The absolute Delta folder is used when the executor lets the script see it, otherwise the
 		workspace-relative path is used; the startup line says which one is live.
 
-	Build 2.32-r30 (2026-12-08)
-		r30 the tool is sealed off from the place it runs in: the primitives it is built on are
-			captured once at load, every callback and thread it registers runs inside a guard, and
-			a frame loader takes its character once -- so a game object that raises, a respawn in
-			the middle of a frame, or anything that rebinds a global can no longer stop it
-		r29 camera probing survives games and admin packs whose objects raise instead of returning
-			nil: HD Admin's Signal class throws from __index for any unknown member, and the heap
-			scan in resolveZoom tested every table in the game, so one Signal connection killed the
-			zoom lookup every two seconds -- and every frame load that called it with it
-		r28 dbg panel reports the rig, whether the animate engine took over, and the camera path
-		r27 the Menu > Settings diagnostics box is gone (the dbg button keeps working); zoom no
-			longer writes Player.CameraMaxZoomDistance, which clamped zoom-out for the whole session
+	Build 2.32-r21 (2026-12-06)
 		r21 removed the forced pad and every auto-reopen; create UI behaves as the original
 		r20 zoom uses the real PlayerModule API (BaseCamera subject distance, else ZoomController.SetZoomParameters, else Player bounds)
 		r19 pad restored to the top-right position
@@ -33,6 +22,7 @@
 		r13 original create buttons forced at load (retried), pad always active
 		r12 original create buttons forced visible: ancestors, ScreenGui and re-parented into Gui
 		r11 pad always visible, parented to the ScreenGui, inert outside create mode
+		r27 zoom drives every ZoomController found in the heap (Tasability-R's approach) with the PlayerModule path as fallback
 		r26 dying in create mode also clears the create buttons (the Died handler skipped SyncMobile)
 		r25 animation bridge calls are pcall'd (one bad game rig can no longer abort a mode switch or playback)
 		r24 idle and test also always reach SyncMobile (a single-frame tape no longer breaks Test)
@@ -67,25 +57,12 @@
 	Credits: Happy_Liam / happa (HappaTAS), plusgiant5 (TASability), TestMicrowaveDinner (scripting help).
 ]]
 
--- The primitives this file is built on, captured once, at load. A script that runs later can rebind
--- a global under us (some admin packs do); a local copy means that changes nothing here. This is the
--- whole of the tool's coupling to the place it runs in: everything below uses these locals, and the
--- only state shared with the game is what the game hands us on purpose.
-local pcall, xpcall, rawget, rawequal = pcall, xpcall, rawget, rawequal
-local getmetatable, setmetatable = getmetatable, setmetatable
-local type, tostring, tonumber = type, tostring, tonumber
-local pairs, ipairs, next, select = pairs, ipairs, next, select
-local error, assert, unpack = error, assert, unpack
-local print, warn = print, warn
-local task, os, math, string, table, coroutine, debug = task, os, math, string, table, coroutine, debug
-local getgc, gethui, getgenv, getrenv, cloneref = getgc, gethui, getgenv, getrenv, cloneref
-
 local VERSION = "V2.32"
-local BUILD = "2.32-r30 (2026-12-08)"
+local BUILD = "2.32-r27 (2026-12-08)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
-local Diag = { zoom = "not probed", zoomW = "not probed", lastErr = "", enabled = false, events = {}, cap = 800, running = false }
+local Diag = { zoom = "not probed", lastErr = "", enabled = false, events = {}, cap = 800, running = false }
 local function TASWhere()
 	local ok, src, line = pcall(debug.info, 3, "sl")
 	if ok then return tostring(src) .. ":" .. tostring(line) end
@@ -182,55 +159,16 @@ function Janitor.cleanup()
 	Janitor.items = {}
 end
 
--- ================================================================================================
---  GUARD  (nothing the game does can stop this tool)
---  Every callback this file registers and every thread it starts runs through Guard.run. An error
---  raised by a game object is counted, named once in the dbg panel, and the callback simply
---  returns: the connection stays alive and the beat loops that drive recording, playback and the
---  stats keep running. The tool owns no table the game can reach, so this is the only place where
---  the two touch.
--- ================================================================================================
-local Guard = { errors = 0, last = "", seen = {} }
-
-function Guard.where(fn)
-	local ok, line = pcall(debug.info, fn, "l")
-	if ok and type(line) == "number" then return "line " .. tostring(line) end
-	return "callback"
-end
-
-function Guard.run(name, fn, ...)
-	local ok, a, b, c = pcall(fn, ...)
-	if ok then return true, a, b, c end
-	Guard.errors = Guard.errors + 1
-	Guard.last = tostring(name)
-	if not Guard.seen[name] then
-		Guard.seen[name] = true
-		Diag.lastErr = tostring(name) .. ": " .. tostring(a)
-		print("[HappaTAS] guarded error in " .. tostring(name) .. ": " .. tostring(a))
-	end
-	return false, a
-end
-
-function Guard.wrap(name, fn)
-	return function(...) return Guard.run(name, fn, ...) end
-end
-
 -- connect + remember, so Unload() can disconnect everything
 local function on(signal, fn)
-	-- one name per handler, from where it was defined, so the panel can point at it
-	local wrapped = Guard.wrap(Guard.where(fn), fn)
-	local ok, c = pcall(signal.Connect, signal, wrapped)
-	if not ok then
-		Diag.lastErr = "connect: " .. tostring(c)
-		return nil
-	end
+	local c = signal:Connect(fn)
 	Janitor.add(c)
 	return c
 end
 
 -- run fn in its own thread and swallow nothing: errors still print, but never kill the caller
 local function spawn(fn, ...)
-	return task.spawn(Guard.wrap("thread " .. Guard.where(fn), fn), ...)
+	return task.spawn(fn, ...)
 end
 
 -- ------------------------------------------------------------------------------------------------ datatype shorthands (used by the generated UI data)
@@ -2156,46 +2094,6 @@ do
 	local shiftlockBlocked = false -- MouseLockController "LockShiftlock" flag from the fork
 	local springRemoved = false -- ZoomController "SpringRemoved" flag from the fork
 
-	-- A game, or an admin pack inside it, can hand us an object whose __index raises instead of
-	-- returning nil. HD Admin's Signal class does exactly that: reading any member a Connection does
-	-- not own raises "Attempt to get Connection::<member> (not a valid member)". Its objects live in
-	-- ReplicatedStorage, so getgc(true) hands them to the heap scan, and the plain `type(obj.Member)`
-	-- probes this bridge used to make died there -- taking the caller (stats, camera, frame loading)
-	-- with them. Every member read on an object we did not create goes through these three:
-	-- rawget for own members (never touches __index), pcall for anything inherited.
-	-- metatables we have already seen raise from __index; one pcall is spent per class, not per object
-	local hostileMeta = setmetatable({}, { __mode = "k" })
-
-	local function safeGet(obj, key)
-		if obj == nil then return nil end
-		if type(obj) == "table" then
-			local own = rawget(obj, key)
-			if own ~= nil then return own end
-			local mt = getmetatable(obj)
-			if mt == nil then return nil end -- no metatable: t[key] is nil, there is nothing to call
-			if hostileMeta[mt] then return nil end
-			local ok, value = pcall(function() return obj[key] end)
-			if ok then return value end
-			hostileMeta[mt] = true -- this class raises for members it does not own: stop asking
-			return nil
-		end
-		local ok, value = pcall(function() return obj[key] end)
-		if ok then return value end
-		return nil
-	end
-
-	local function hasMethod(obj, key)
-		return type(safeGet(obj, key)) == "function"
-	end
-
-	local function callMethod(obj, key, ...)
-		local fn = safeGet(obj, key)
-		if type(fn) ~= "function" then return false end
-		return pcall(fn, obj, ...)
-	end
-
-	Bridge.SafeGet, Bridge.HasMethod, Bridge.CallMethod = safeGet, hasMethod, callMethod
-
 	local function patch(tbl, key, makeWrapper)
 		if type(tbl) ~= "table" then return false end
 		local ok = pcall(function()
@@ -2247,10 +2145,9 @@ do
 			end
 		end
 		-- MouseLockController:DoMouseLockSwitch -> ignore the shiftlock key while a TAS is being tested
-		local ctrl = cameras and safeGet(cameras, "activeMouseLockController")
+		local ctrl = cameras and cameras.activeMouseLockController
 		if ctrl then
-			local okMt, cls = pcall(getmetatable, ctrl)
-			if not okMt then cls = nil end
+			local cls = getmetatable(ctrl)
 			if type(cls) == "table" then
 				patch(cls, "DoMouseLockSwitch", function(orig)
 					return function(self, name, state, input, ...)
@@ -2269,17 +2166,17 @@ do
 		local pm = ps and ps:FindFirstChild("PlayerModule")
 		if not pm then return nil end
 		local ok, mod = pcall(require, pm)
-		if not ok or type(mod) ~= "table" or not hasMethod(mod, "GetCameras") then return nil end
+		if not ok or type(mod) ~= "table" or type(mod.GetCameras) ~= "function" then return nil end
 		local ok2, cams = pcall(function() return mod:GetCameras() end)
 		if not ok2 or type(cams) ~= "table" then return nil end
 		cameras = cams
-		pcall(applyPatches, pm) -- a game that fights the wrapping must not cost us the camera
+		applyPatches(pm)
 		return cameras
 	end
 
 	-- keeps trying in the background until the game's camera scripts are reachable
 	function Bridge.Init()
-		spawn(function()
+		task.spawn(function()
 			local t0 = os.clock()
 			while not Janitor.unloading and not resolve() and os.clock() - t0 < 120 do
 				task.wait(0.5)
@@ -2294,30 +2191,51 @@ do
 	-- Resolved once and cached: this runs several times a frame.
 	local zoomController, zoomScannedAt = nil, -1
 
+	-- Tasability-R keeps every live ZoomController it can find and drives them all. The PlayerModule
+	-- path above is the tidy route; this list is what survives games that replace or rename it.
+	local zoomControllers, zoomListScannedAt = {}, -1
+
+	local function collectZoomControllers()
+		if #zoomControllers > 0 then return zoomControllers end
+		local now = os.clock()
+		if now - zoomListScannedAt < 5 then return zoomControllers end
+		zoomListScannedAt = now
+		if type(getgc) ~= "function" then return zoomControllers end
+		local ok, all = pcall(getgc, true)
+		if not ok or type(all) ~= "table" then return zoomControllers end
+		for _, t in pairs(all) do
+			if type(t) == "table"
+				and type(t.SetCameraToSubjectDistance) == "function"
+				and type(t.GetCameraToSubjectDistance) == "function"
+				and t.FIRST_PERSON_DISTANCE_THRESHOLD ~= nil then
+				zoomControllers[#zoomControllers + 1] = t
+			end
+		end
+		return zoomControllers
+	end
+
 	local function resolveZoom()
 		if zoomController then return zoomController end
 		local cams = resolve()
 		if not cams then return nil end
-		local z = safeGet(cams, "activeZoomController")
-		if type(z) == "table" and hasMethod(z, "SetCameraToSubjectDistance") then
+		local z = cams.activeZoomController
+		if type(z) == "table" and type(z.SetCameraToSubjectDistance) == "function" then
 			zoomController = z
 			return z
 		end
-		local ctrl = safeGet(cams, "activeCameraController")
+		local ctrl = cams.activeCameraController
 		if type(ctrl) == "table" then
-			local zc = safeGet(ctrl, "zoomController") or safeGet(ctrl, "ZoomController")
-			if type(zc) == "table" and hasMethod(zc, "SetCameraToSubjectDistance") then
+			local zc = ctrl.zoomController or ctrl.ZoomController
+			if type(zc) == "table" and type(zc.SetCameraToSubjectDistance) == "function" then
 				zoomController = zc
 				return zc
 			end
-			if hasMethod(ctrl, "SetCameraToSubjectDistance") then
+			if type(ctrl.SetCameraToSubjectDistance) == "function" then
 				zoomController = ctrl
 				return ctrl
 			end
 		end
-		-- walking every table in the heap is a last resort, at most every two seconds. Every table
-		-- in the heap means every table the game and its admin packs own, so each probe below has to
-		-- be one that cannot raise: this scan is exactly where the Signal connections killed it
+		-- walking every table in the heap is a last resort, at most every two seconds
 		local now = os.clock()
 		if now - zoomScannedAt < 2 then return nil end
 		zoomScannedAt = now
@@ -2326,9 +2244,9 @@ do
 			if ok and type(all) == "table" then
 				for _, t in pairs(all) do
 					if type(t) == "table"
-						and hasMethod(t, "SetCameraToSubjectDistance")
-						and hasMethod(t, "GetCameraToSubjectDistance")
-						and safeGet(t, "FIRST_PERSON_DISTANCE_THRESHOLD") ~= nil then
+						and type(t.SetCameraToSubjectDistance) == "function"
+						and type(t.GetCameraToSubjectDistance) == "function"
+						and t.FIRST_PERSON_DISTANCE_THRESHOLD ~= nil then
 						zoomController = t
 						return t
 					end
@@ -2339,29 +2257,28 @@ do
 	end
 
 	function Bridge.GetZoom()
+		for _, zc in ipairs(collectZoomControllers()) do
+			local ok, z = pcall(zc.GetCameraToSubjectDistance, zc)
+			if ok and type(z) == "number" and z ~= 12.5 then Diag.zoom = "zoom-list"; return z end
+		end
 		local cams = resolve()
-		local ctrl = cams and safeGet(cams, "activeCameraController")
-		if ctrl and hasMethod(ctrl, "GetCameraToSubjectDistance") then
-			local ok, z = callMethod(ctrl, "GetCameraToSubjectDistance")
+		local ctrl = cams and cams.activeCameraController
+		if ctrl and type(ctrl.GetCameraToSubjectDistance) == "function" then
+			local ok, z = pcall(ctrl.GetCameraToSubjectDistance, ctrl)
 			if ok and type(z) == "number" then Diag.zoom = "camera-controller"; return z end
 		end
 		local zc = resolveZoom()
-		if zc and hasMethod(zc, "GetZoomRadius") then
-			local ok, z = callMethod(zc, "GetZoomRadius")
+		if zc and type(zc.GetZoomRadius) == "function" then
+			local ok, z = pcall(zc.GetZoomRadius, zc)
 			if ok and type(z) == "number" then Diag.zoom = "zoom-controller"; return z end
 		end
-		-- nothing in the engine answered: read the distance straight off the camera so the stats and
-		-- the recorded frames stay sane. This used to raise on top of everything else
-		Diag.zoom = "camera-cframe"
-		local cam = workspace.CurrentCamera
-		local ok, d = pcall(function() return (cam.CFrame.Position - cam.Focus.Position).Magnitude end)
-		if ok and type(d) == "number" then return d end
-		return 0
+		local cam = workspace.CurrentCamera -- last resort: how far the camera sits from its focus
+		return (cam.CFrame.Position - cam.Focus.Position).Magnitude
 	end
 
 	function Bridge.RemoveZoomSpring()
 		springRemoved = true
-		spawn(function()
+		task.spawn(function()
 			RunService.Heartbeat:Wait()
 			springRemoved = false
 		end)
@@ -2369,58 +2286,65 @@ do
 
 	function Bridge.SetZoom(zoom, static)
 		if type(zoom) ~= "number" then return end
+		local list = collectZoomControllers()
+		if #list > 0 then
+			local any = false
+			for _, zc in ipairs(list) do
+				local ok = pcall(zc.SetCameraToSubjectDistance, zc, zoom)
+				if ok then any = true end
+			end
+			if any then
+				Diag.zoom = "zoom-list"
+				if static then
+					for _, zc in ipairs(list) do
+						if type(zc.ReleaseSpring) == "function" then pcall(zc.ReleaseSpring, zc) end
+					end
+				end
+				return
+			end
+			zoomControllers = {} -- stale: every call failed, rescan next time
+		end
 		-- Read from the engine's own modules (Roblox/Core-Scripts, PlayerModule):
 		--   BaseCamera (the active camera controller) owns SetCameraToSubjectDistance
 		--   ZoomController owns SetZoomParameters(goal, delta) / ReleaseSpring, NOT the above
+		--   Player.CameraMaxZoomDistance is the engine-level bound that always exists
 		local cams = resolve()
-		local ctrl = cams and safeGet(cams, "activeCameraController")
-		if ctrl and hasMethod(ctrl, "SetCameraToSubjectDistance") then
-			local ok = callMethod(ctrl, "SetCameraToSubjectDistance", zoom)
-			if ok then Diag.zoomW = "camera-controller"; return end
+		local ctrl = cams and cams.activeCameraController
+		if ctrl and type(ctrl.SetCameraToSubjectDistance) == "function" then
+			local ok = pcall(ctrl.SetCameraToSubjectDistance, ctrl, zoom)
+			if ok then Diag.zoom = "camera-controller"; return end
 		end
 		local zc = resolveZoom()
-		if zc and hasMethod(zc, "SetZoomParameters") then
-			local ok = callMethod(zc, "SetZoomParameters", zoom, 0)
+		if zc and type(zc.SetZoomParameters) == "function" then
+			local ok = pcall(zc.SetZoomParameters, zc, zoom, 0)
 			if ok then
-				Diag.zoomW = "zoom-controller"
-				-- delta 0 parks the spring; it has to be let go or the goal is never reached
-				callMethod(zc, "ReleaseSpring")
+				Diag.zoom = "zoom-controller"
+				if static and type(zc.ReleaseSpring) == "function" then pcall(zc.ReleaseSpring, zc) end
 				return
 			end
 		end
-		-- nothing in the engine exposes the distance here. Deliberately left alone: writing
-		-- Player.CameraMaxZoomDistance used to clamp the player for the rest of the session, so
-		-- once a create-mode frame set it, zooming out never came back even after leaving create
-		Diag.zoomW = "none"
-	end
-
-	-- one line for the dbg panel: what the camera is and which zoom path the tool can reach
-	function Bridge.DescribeCamera()
-		local ok, line = pcall(function()
-			local cams = resolve()
-			local ctrl = cams and safeGet(cams, "activeCameraController")
-			local cam = workspace.CurrentCamera
-			return string.format("cam %s  ctrl %s  zoompath %s",
-				cam and tostring(cam.CameraType and cam.CameraType.Name or cam.CameraType) or "none",
-				ctrl and tostring(safeGet(ctrl, "ClassName") or "table") or "no-player-module",
-				tostring(Diag.zoomW))
-		end)
-		return ok and line or ("cam ? " .. tostring(line))
+		if LocalPlayer then
+			local ok = pcall(function()
+				LocalPlayer.CameraMaxZoomDistance = math.max(zoom, LocalPlayer.CameraMinZoomDistance)
+			end)
+			Diag.zoom = ok and "player-bounds" or "none"
+		end
 	end
 
 	function Bridge.IsShiftlocked() -- true when shiftlock is currently on
 		local cams = resolve()
-		local ctrl = cams and safeGet(cams, "activeMouseLockController")
-		local locked = ctrl and safeGet(ctrl, "isMouseLocked")
-		if type(locked) == "boolean" then return locked end
+		local ctrl = cams and cams.activeMouseLockController
+		if ctrl and type(ctrl.isMouseLocked) == "boolean" then return ctrl.isMouseLocked end
 		local ok, icon = pcall(function() return LocalPlayer:GetMouse().Icon end)
 		return ok and icon == "rbxasset://textures/MouseLockedCursor.png"
 	end
 
 	function Bridge.ShiftlockSwitch() -- scripted toggle, works even while the key is blocked
 		local cams = resolve()
-		local ctrl = cams and safeGet(cams, "activeMouseLockController")
-		if ctrl then callMethod(ctrl, "OnMouseLockToggled") end
+		local ctrl = cams and cams.activeMouseLockController
+		if ctrl and type(ctrl.OnMouseLockToggled) == "function" then
+			pcall(ctrl.OnMouseLockToggled, ctrl)
+		end
 	end
 
 	function Bridge.LockShiftlock(lock)
@@ -2430,8 +2354,10 @@ do
 	function Bridge.ShiftlockRotation(value)
 		rotate = value and true or false
 		local cams = resolve()
-		local ctrl = cams and safeGet(cams, "activeCameraController")
-		if ctrl then callMethod(ctrl, "UpdateMouseBehavior") end
+		local ctrl = cams and cams.activeCameraController
+		if ctrl and type(ctrl.UpdateMouseBehavior) == "function" then
+			pcall(ctrl.UpdateMouseBehavior, ctrl)
+		end
 	end
 
 	function Bridge.Restore()
@@ -2446,8 +2372,10 @@ do
 		end
 		originals = {}
 		local cams = cameras
-		local ctrl = cams and safeGet(cams, "activeCameraController")
-		if ctrl then callMethod(ctrl, "UpdateMouseBehavior") end
+		local ctrl = cams and cams.activeCameraController
+		if ctrl and type(ctrl.UpdateMouseBehavior) == "function" then
+			pcall(ctrl.UpdateMouseBehavior, ctrl)
+		end
 	end
 
 	-- animation hooks are filled in by the Animate engine below
@@ -3362,7 +3290,7 @@ do
 			end
 		end)
 
-		spawn(function()
+		task.spawn(function()
 			while self.alive and Figure.Parent ~= nil do
 				task.wait(0.1)
 				if not self.alive then break end
@@ -3387,24 +3315,10 @@ do
 		end
 	end
 
-	-- one line for the dbg panel: is the TAS-driven animate engine running, or is the game's
-	-- own Animate still in charge (R6 only supports the engine; R15 keeps the game's script)
-	function AnimEngine.Describe(char)
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		local rig = hum and tostring(hum.RigType and hum.RigType.Name or hum.RigType) or "no-rig"
-		if AnimEngine.current then
-			local tracks = 0
-			pcall(function() tracks = #hum:GetPlayingAnimationTracks() end)
-			return string.format("anim engine  rig %s  tracks %d", rig, tracks)
-		end
-		return string.format("anim game-animate  rig %s%s", rig,
-			AnimEngine.disabledAnimate and "  (engine idled)" or "")
-	end
-
 	function AnimEngine.Attach(char)
 		AnimEngine.Detach()
 		if not CONFIG.TakeOverAnimate then return end
-		spawn(function()
+		task.spawn(function()
 			local hum = char:WaitForChild("Humanoid", 10)
 			if not hum or Janitor.unloading then return end
 			if hum.RigType ~= Enum.HumanoidRigType.R6 then
@@ -3724,29 +3638,23 @@ do
 	end
 
 	function SetStats(statMode, FrameData, FrameTime, frameNo)
-		-- the stats panel runs on Heartbeat next to the frame loop; a broken camera or a label the
-		-- game took away must not be able to spam the log or stall anything else
-		local ok, err = pcall(function()
-			if (GetSetting("Show Stats (" .. statMode .. ")") == 1) or (statMode == 3 and GetSetting("Playback Speed") ~= 1) then
-				if statMode == "Idle" then
-					local okZoom, zoomNow = pcall(GetCameraZoom)
-					SS.Idle(FrameTime, okZoom and zoomNow or 0)
-				elseif statMode == "Create" then
-					SS.Create(paused, frameNo, FrameData)
-				elseif statMode == "Test" then
-					SS.Test(TestingTimer, GetSetting("Playback Speed"))
-				end
-			else
-				SS.Hide()
+		if (GetSetting("Show Stats (" .. statMode .. ")") == 1) or (statMode == 3 and GetSetting("Playback Speed") ~= 1) then
+			if statMode == "Idle" then
+				SS.Idle(FrameTime, GetCameraZoom())
+			elseif statMode == "Create" then
+				SS.Create(paused, frameNo, FrameData)
+			elseif statMode == "Test" then
+				SS.Test(TestingTimer, GetSetting("Playback Speed"))
 			end
-			if merge then
-				SS.Merge(mergeReqDist, mergeCFrame, FrameData)
-				MergeStats.Visible = true
-			else
-				MergeStats.Visible = false
-			end
-		end)
-		if not ok then Diag.lastErr = "stats: " .. tostring(err) end
+		else
+			SS.Hide()
+		end
+		if merge then
+			SS.Merge(mergeReqDist, mergeCFrame, FrameData)
+			MergeStats.Visible = true
+		else
+			MergeStats.Visible = false
+		end
 	end
 
 	function GetCameraZoom()
@@ -3778,21 +3686,16 @@ do
 	function UpdateCamera(FrameData, UnlockShift)
 		if not SetCam() then return end
 
-		-- every one of these touches a game-owned or admin-owned object, and none of them may abort
-		-- the caller: LoadFrame still has to place the character, replay the animation and set the
-		-- velocity for this frame. A camera the tool cannot reach is a degraded zoom, not a dead TAS
-		pcall(function()
-			workspace.CurrentCamera.CFrame = TableToCFrame(FrameData.CamCframe)
-		end)
+		workspace.CurrentCamera.CFrame = TableToCFrame(FrameData.CamCframe)
 
 		if not UnlockShift then
-			local okLock, IsShiftLock = pcall(function() return Bridge.IsShiftlocked() and 1 or 0 end)
-			if okLock and IsShiftLock ~= FrameData.ShiftLock then
-				pcall(Bridge.ShiftlockSwitch)
+			local IsShiftLock = Bridge.IsShiftlocked() and 1 or 0
+			if IsShiftLock ~= FrameData.ShiftLock then
+				Bridge.ShiftlockSwitch()
 			end
 		end
 
-		pcall(SetCameraZoom, FrameData.Zoom, mode == 2)
+		SetCameraZoom(FrameData.Zoom, mode == 2)
 	end
 
 	function LoadFrame(FrameData, unpausing, backtrack)
@@ -3800,20 +3703,14 @@ do
 		-- a frame that is still being recorded has no position/state yet, there is nothing to load from it
 		if not FrameData.Cframe or not FrameData.State or not FrameData.Velocity then return end
 
-		-- take the character once, for this frame only: a respawn or a cleanup in the middle of a
-		-- frame must not leave half of it applied, and nothing below may touch a character that is
-		-- already gone (that is an index error on nil, not a TAS failure)
 		local c = p.Character
-		local hrp = c and c:FindFirstChild("HumanoidRootPart")
-		local hum = c and c:FindFirstChildOfClass("Humanoid")
-		if not c or not hrp or not hum then return end
 
 		if not unpausing then
-			if hrp.Anchored ~= (mode ~= 3) then
+			if HRP.Anchored ~= (mode ~= 3) then
 				anchor(mode ~= 3)
 			end
 
-			hrp.CFrame = TableToCFrame(FrameData.Cframe)
+			HRP.CFrame = TableToCFrame(FrameData.Cframe)
 			UpdateCamera(FrameData)
 
 		else -- when unpausing
@@ -3824,10 +3721,10 @@ do
 			anchor(false)
 		end
 
-		hrp.AssemblyLinearVelocity = TableToVector3(FrameData.Velocity.Linear)
-		hrp.AssemblyAngularVelocity = TableToVector3(FrameData.Velocity.Angular)
+		HRP.AssemblyLinearVelocity = TableToVector3(FrameData.Velocity.Linear)
+		HRP.AssemblyAngularVelocity = TableToVector3(FrameData.Velocity.Angular)
 
-		hum:ChangeState(FrameData.State)
+		c.Humanoid:ChangeState(FrameData.State)
 
 		-- Backtracking finds the most recent animation to play when going back frames
 		-- Since animations can be played multiple times in a row, it searches for the first occurance to match the AnimTime
@@ -3859,7 +3756,7 @@ do
 	end
 
 	function anchor(value)
-		if HRP and HRP.Parent then HRP.Anchored = value end
+		HRP.Anchored = value
 		Bridge.ShiftlockRotation(not value) -- so ur character doesnt look at camera when anchored
 	end
 
@@ -4294,7 +4191,7 @@ do
 		charload(char)
 		if ResumeCreate then
 			ResumeCreate = false
-			spawn(function()
+			task.spawn(function()
 				task.wait(0.8)
 				Diag.push("mode", "resuming create after respawn")
 				pcall(inputs.Create, true)
@@ -4640,19 +4537,13 @@ do
 					if ch:FindFirstChild("HumanoidRootPart") then root = "ok" end
 				end
 			end)
-			local ch = game:GetService("Players").LocalPlayer.Character
-			local okA, animLine = pcall(AnimEngine.Describe, ch)
-			local okC, camLine = pcall(Bridge.DescribeCamera)
 			return table.concat({
 				"HappaTAS " .. tostring(BUILD),
 				string.format("mode %d  paused %s  frames %d  frame %d", mode, tostring(paused), #data, frame),
 				string.format("rig %s  HRP %s  char %s", hum, root, charName),
-				okA and animLine or ("anim ? " .. tostring(animLine)),
-				okC and camLine or ("cam ? " .. tostring(camLine)),
-				"zoom " .. tostring(Diag.zoom) .. "  write " .. tostring(Diag.zoomW),
+				"zoom " .. tostring(Diag.zoom),
 				"place " .. tostring(game.PlaceId),
-				"err " .. ((Diag.lastErr ~= "" and Diag.lastErr) or "-")
-					.. (Guard.errors > 0 and ("  (guarded " .. tostring(Guard.errors) .. " from " .. tostring(Guard.last) .. ")") or ""),
+				"err " .. ((Diag.lastErr ~= "" and Diag.lastErr) or "-"),
 			}, "\n")
 		end
 		Diag.text = DebugText   -- the menu (Menu > Settings) reuses this builder
@@ -4675,7 +4566,7 @@ do
 			DebugOn = not DebugOn
 			MobileUI.DebugPanel.Visible = DebugOn
 			if DebugOn then
-				spawn(function()
+				task.spawn(function()
 					while DebugOn do
 						pcall(function() MobileUI.DebugPanel.Text.Text = DebugText() end)
 						task.wait(0.4)
@@ -5263,6 +5154,211 @@ do
 		on(menu.SavesToggle.MouseButton1Click, function() tab("Saves") end)
 		on(menu.HelpToggle.MouseButton1Click, function() tab("Help") end)
 		on(menu.MoreToggle.MouseButton1Click, function() tab("More") end)
+
+		-- ===== r8: diagnostics mode (toggle + export) in Menu > Settings =====
+		do
+			local box = Instance.new("Frame")
+			box.Name = "TASDiagnostics"
+			box.Size = UDim2.new(1, 0, 0, 146)
+			box.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+			box.BackgroundTransparency = 0.45
+			box.BorderSizePixel = 0
+			box.LayoutOrder = 999
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0, 6)
+			corner.Parent = box
+
+			local title = Instance.new("TextLabel")
+			title.BackgroundTransparency = 1
+			title.Position = UDim2.new(0, 10, 0, 4)
+			title.Size = UDim2.new(1, -20, 0, 20)
+			title.Font = Enum.Font.Code
+			title.TextSize = 15
+			title.TextXAlignment = Enum.TextXAlignment.Left
+			title.TextColor3 = Color3.fromRGB(255, 235, 150)
+			title.Text = "DIAGNOSTICS"
+			title.Parent = box
+
+			local toggle = Instance.new("TextButton")
+			toggle.Name = "Toggle"
+			toggle.Position = UDim2.new(0, 10, 0, 28)
+			toggle.Size = UDim2.new(0.55, -12, 0, 34)
+			toggle.Font = Enum.Font.Code
+			toggle.TextSize = 15
+			toggle.TextColor3 = Color3.fromRGB(255, 255, 255)
+			toggle.Text = "mode: OFF"
+			toggle.Parent = box
+			local c1 = Instance.new("UICorner"); c1.CornerRadius = UDim.new(0, 5); c1.Parent = toggle
+
+			local export = Instance.new("TextButton")
+			export.Name = "Export"
+			export.Position = UDim2.new(0.55, 2, 0, 28)
+			export.Size = UDim2.new(0.45, -12, 0, 34)
+			export.Font = Enum.Font.Code
+			export.TextSize = 15
+			export.TextColor3 = Color3.fromRGB(255, 255, 255)
+			export.Text = "export report"
+			export.Parent = box
+			local c2 = Instance.new("UICorner"); c2.CornerRadius = UDim.new(0, 5); c2.Parent = export
+
+			local out = Instance.new("TextLabel")
+			out.Name = "Out"
+			out.BackgroundTransparency = 1
+			out.Position = UDim2.new(0, 10, 0, 68)
+			out.Size = UDim2.new(1, -20, 1, -74)
+			out.Font = Enum.Font.Code
+			out.TextSize = 13
+			out.TextXAlignment = Enum.TextXAlignment.Left
+			out.TextYAlignment = Enum.TextYAlignment.Top
+			out.TextWrapped = true
+			out.TextColor3 = Color3.fromRGB(200, 230, 255)
+			out.Text = "off - nothing is collected while off"
+			out.Parent = box
+			box.Parent = menu.SettingsFrame
+
+			local function refreshButtons()
+				toggle.Text = "mode: " .. (Diag.enabled and "ON (collecting)" or "OFF")
+				toggle.BackgroundColor3 = Diag.enabled and Color3.fromRGB(40, 120, 60) or Color3.fromRGB(55, 55, 55)
+				export.BackgroundColor3 = Diag.enabled and Color3.fromRGB(65, 90, 145) or Color3.fromRGB(40, 40, 40)
+				export.TextColor3 = Diag.enabled and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(130, 130, 130)
+			end
+
+			function Diag.start()
+				if Diag.running then return end
+				Diag.running = true
+				task.spawn(function()
+					while Diag.enabled do
+						pcall(function()
+							Diag.push("state", (Diag.sample and Diag.sample()) or "no sample")
+						end)
+						task.wait(1)
+					end
+					Diag.running = false
+				end)
+			end
+
+			function Diag.uiDump()
+				local lines = {}
+				local function walk(inst, depth, path)
+					if depth > 5 or #lines > 300 then return end
+					for _, ch in ipairs(inst:GetChildren()) do
+						if ch:IsA("GuiObject") then
+							local sz = ch.AbsoluteSize
+							lines[#lines + 1] = string.format("%s%s (%s) vis=%s size=%dx%d",
+								path, ch.Name, ch.ClassName, tostring(ch.Visible), sz.X, sz.Y)
+							walk(ch, depth + 1, path .. "  ")
+						elseif ch:IsA("Folder") or ch:IsA("LayerCollector") then
+							-- most of the mobile tree hangs under Folders; skipping them was why the export
+							-- never showed the create buttons or the mode buttons at all
+							lines[#lines + 1] = string.format("%s%s (%s)", path, ch.Name, ch.ClassName)
+							walk(ch, depth + 1, path .. "  ")
+						end
+					end
+				end
+				pcall(function() walk(Gui, 0, "") end)
+				pcall(function() if Diag.mobileRoot then walk(Diag.mobileRoot, 0, "[mobile] ") end end)
+				return table.concat(lines, "\n")
+			end
+
+			function Diag.export()
+				if not Diag.enabled then return nil, "diagnostics are off" end
+				local store = (type(Store) == "table") and Store or nil
+				if not store or not store.Ready then return nil, "file functions unavailable" end
+				local dir = store.RootPath .. "/Diagnostics"
+				pcall(function() if not isfolder(dir) then makefolder(dir) end end)
+				local stamp = os.date("%Y%m%d-%H%M%S")
+				local path = string.format("%s/%s-%s.txt", dir, tostring(game.PlaceId), stamp)
+				local settings = {}
+				pcall(function()
+					for _, v in ipairs(SettingValues:GetChildren()) do
+						settings[#settings + 1] = string.format("%s=%s", v.Name, tostring(v.Value))
+					end
+				end)
+				local caps = {}
+				local probes = {
+					writefile = function() return writefile end,
+					readfile = function() return readfile end,
+					isfile = function() return isfile end,
+					isfolder = function() return isfolder end,
+					makefolder = function() return makefolder end,
+					listfiles = function() return listfiles end,
+					delfile = function() return delfile end,
+					httpget = function() return httpget end,
+					getgc = function() return getgc end,
+					hookmetamethod = function() return hookmetamethod end,
+					hookfunction = function() return hookfunction end,
+					gethui = function() return gethui end,
+					setthreadidentity = function() return setthreadidentity end,
+					keypress = function() return keypress end,
+					keyrelease = function() return keyrelease end,
+					mouse1press = function() return mouse1press end,
+					mousemoveabs = function() return mousemoveabs end,
+					mousemoverel = function() return mousemoverel end,
+					isrbxactive = function() return isrbxactive end,
+					setclipboard = function() return setclipboard end,
+				}
+				for name, get in pairs(probes) do
+					local okP, v = pcall(get)
+					caps[#caps + 1] = name .. "=" .. (okP and type(v) or "err")
+				end
+				local report = table.concat({
+					"HappaTAS diagnostics report",
+					"build: " .. tostring(BUILD),
+					"exported: " .. os.date("%Y-%m-%d %H:%M:%S"),
+					"place: " .. tostring(game.PlaceId) .. " (" .. tostring(game.Name) .. ")",
+					"job: " .. tostring(game.JobId),
+					"root: " .. tostring((type(Store) == "table" and Store.RootPath) or "?"),
+					"",
+					"executor: " .. table.concat(caps, " "),
+					"settings: " .. table.concat(settings, " "),
+					"state: " .. ((Diag.sample and Diag.sample()) or "?"),
+					"input: touch=" .. tostring(uis.TouchEnabled) .. " keyboard=" .. tostring(uis.KeyboardEnabled)
+						.. " guiParent=" .. tostring(Gui and Gui.Parent and Gui.Parent.Name)
+						.. " guiEnabled=" .. tostring(Gui and Gui.Enabled),
+					"last error: " .. ((Diag.lastErr ~= "" and Diag.lastErr) or "-"),
+					"",
+					"--- ui ---",
+					Diag.uiDump(),
+					"",
+					"--- events (" .. tostring(#Diag.events) .. ") ---",
+					table.concat(Diag.events, "\n"),
+				}, "\n")
+				local ok, err = pcall(writefile, path, report)
+				if not ok then return nil, tostring(err) end
+				return path
+			end
+
+			toggle.MouseButton1Click:Connect(function()
+				Diag.enabled = not Diag.enabled
+				if Diag.enabled then
+					Diag.events = {}
+					Diag.push("diag", "collection started")
+					Diag.start()
+					out.Text = "collecting... press export when the bug happens"
+				else
+					Diag.push("diag", "collection stopped")
+					out.Text = "off - last run kept " .. tostring(#Diag.events) .. " events"
+				end
+				refreshButtons()
+			end)
+
+			export.MouseButton1Click:Connect(function()
+				if not Diag.enabled then
+					out.Text = "turn diagnostics on first"
+					return
+				end
+				local ok, savedPath, reason = pcall(Diag.export)
+				if not ok then
+					out.Text = "export error: " .. tostring(savedPath)
+				elseif savedPath then
+					out.Text = "saved: " .. tostring(savedPath)
+				else
+					out.Text = "export failed: " .. tostring(reason)
+				end
+			end)
+
+			refreshButtons()
+		end
 
 		on(MoreFrame.List["1Model"].MouseButton1Click, function()
 			if onUnload then onUnload() end
