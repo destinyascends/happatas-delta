@@ -10,7 +10,11 @@
 		The absolute Delta folder is used when the executor lets the script see it, otherwise the
 		workspace-relative path is used; the startup line says which one is live.
 
-	Build 2.32-r28 (2026-12-08)
+	Build 2.32-r29 (2026-12-08)
+		r29 camera probing survives games and admin packs whose objects raise instead of returning
+			nil: HD Admin's Signal class throws from __index for any unknown member, and the heap
+			scan in resolveZoom tested every table in the game, so one Signal connection killed the
+			zoom lookup every two seconds -- and every frame load that called it with it
 		r28 dbg panel reports the rig, whether the animate engine took over, and the camera path
 		r27 the Menu > Settings diagnostics box is gone (the dbg button keeps working); zoom no
 			longer writes Player.CameraMaxZoomDistance, which clamped zoom-out for the whole session
@@ -60,11 +64,11 @@
 ]]
 
 local VERSION = "V2.32"
-local BUILD = "2.32-r28 (2026-12-08)"
+local BUILD = "2.32-r29 (2026-12-08)"
 
 -- r6: the Roblox console is not reachable everywhere (age gate, mobile), so every diagnostic
 -- the panel shows is collected here and drawn in-game instead of printed.
-local Diag = { zoom = "not probed", lastErr = "", enabled = false, events = {}, cap = 800, running = false }
+local Diag = { zoom = "not probed", zoomW = "not probed", lastErr = "", enabled = false, events = {}, cap = 800, running = false }
 local function TASWhere()
 	local ok, src, line = pcall(debug.info, 3, "sl")
 	if ok then return tostring(src) .. ":" .. tostring(line) end
@@ -2096,6 +2100,46 @@ do
 	local shiftlockBlocked = false -- MouseLockController "LockShiftlock" flag from the fork
 	local springRemoved = false -- ZoomController "SpringRemoved" flag from the fork
 
+	-- A game, or an admin pack inside it, can hand us an object whose __index raises instead of
+	-- returning nil. HD Admin's Signal class does exactly that: reading any member a Connection does
+	-- not own raises "Attempt to get Connection::<member> (not a valid member)". Its objects live in
+	-- ReplicatedStorage, so getgc(true) hands them to the heap scan, and the plain `type(obj.Member)`
+	-- probes this bridge used to make died there -- taking the caller (stats, camera, frame loading)
+	-- with them. Every member read on an object we did not create goes through these three:
+	-- rawget for own members (never touches __index), pcall for anything inherited.
+	-- metatables we have already seen raise from __index; one pcall is spent per class, not per object
+	local hostileMeta = setmetatable({}, { __mode = "k" })
+
+	local function safeGet(obj, key)
+		if obj == nil then return nil end
+		if type(obj) == "table" then
+			local own = rawget(obj, key)
+			if own ~= nil then return own end
+			local mt = getmetatable(obj)
+			if mt == nil then return nil end -- no metatable: t[key] is nil, there is nothing to call
+			if hostileMeta[mt] then return nil end
+			local ok, value = pcall(function() return obj[key] end)
+			if ok then return value end
+			hostileMeta[mt] = true -- this class raises for members it does not own: stop asking
+			return nil
+		end
+		local ok, value = pcall(function() return obj[key] end)
+		if ok then return value end
+		return nil
+	end
+
+	local function hasMethod(obj, key)
+		return type(safeGet(obj, key)) == "function"
+	end
+
+	local function callMethod(obj, key, ...)
+		local fn = safeGet(obj, key)
+		if type(fn) ~= "function" then return false end
+		return pcall(fn, obj, ...)
+	end
+
+	Bridge.SafeGet, Bridge.HasMethod, Bridge.CallMethod = safeGet, hasMethod, callMethod
+
 	local function patch(tbl, key, makeWrapper)
 		if type(tbl) ~= "table" then return false end
 		local ok = pcall(function()
@@ -2147,9 +2191,10 @@ do
 			end
 		end
 		-- MouseLockController:DoMouseLockSwitch -> ignore the shiftlock key while a TAS is being tested
-		local ctrl = cameras and cameras.activeMouseLockController
+		local ctrl = cameras and safeGet(cameras, "activeMouseLockController")
 		if ctrl then
-			local cls = getmetatable(ctrl)
+			local okMt, cls = pcall(getmetatable, ctrl)
+			if not okMt then cls = nil end
 			if type(cls) == "table" then
 				patch(cls, "DoMouseLockSwitch", function(orig)
 					return function(self, name, state, input, ...)
@@ -2168,7 +2213,7 @@ do
 		local pm = ps and ps:FindFirstChild("PlayerModule")
 		if not pm then return nil end
 		local ok, mod = pcall(require, pm)
-		if not ok or type(mod) ~= "table" or type(mod.GetCameras) ~= "function" then return nil end
+		if not ok or type(mod) ~= "table" or not hasMethod(mod, "GetCameras") then return nil end
 		local ok2, cams = pcall(function() return mod:GetCameras() end)
 		if not ok2 or type(cams) ~= "table" then return nil end
 		cameras = cams
@@ -2197,24 +2242,26 @@ do
 		if zoomController then return zoomController end
 		local cams = resolve()
 		if not cams then return nil end
-		local z = cams.activeZoomController
-		if type(z) == "table" and type(z.SetCameraToSubjectDistance) == "function" then
+		local z = safeGet(cams, "activeZoomController")
+		if type(z) == "table" and hasMethod(z, "SetCameraToSubjectDistance") then
 			zoomController = z
 			return z
 		end
-		local ctrl = cams.activeCameraController
+		local ctrl = safeGet(cams, "activeCameraController")
 		if type(ctrl) == "table" then
-			local zc = ctrl.zoomController or ctrl.ZoomController
-			if type(zc) == "table" and type(zc.SetCameraToSubjectDistance) == "function" then
+			local zc = safeGet(ctrl, "zoomController") or safeGet(ctrl, "ZoomController")
+			if type(zc) == "table" and hasMethod(zc, "SetCameraToSubjectDistance") then
 				zoomController = zc
 				return zc
 			end
-			if type(ctrl.SetCameraToSubjectDistance) == "function" then
+			if hasMethod(ctrl, "SetCameraToSubjectDistance") then
 				zoomController = ctrl
 				return ctrl
 			end
 		end
-		-- walking every table in the heap is a last resort, at most every two seconds
+		-- walking every table in the heap is a last resort, at most every two seconds. Every table
+		-- in the heap means every table the game and its admin packs own, so each probe below has to
+		-- be one that cannot raise: this scan is exactly where the Signal connections killed it
 		local now = os.clock()
 		if now - zoomScannedAt < 2 then return nil end
 		zoomScannedAt = now
@@ -2223,9 +2270,9 @@ do
 			if ok and type(all) == "table" then
 				for _, t in pairs(all) do
 					if type(t) == "table"
-						and type(t.SetCameraToSubjectDistance) == "function"
-						and type(t.GetCameraToSubjectDistance) == "function"
-						and t.FIRST_PERSON_DISTANCE_THRESHOLD ~= nil then
+						and hasMethod(t, "SetCameraToSubjectDistance")
+						and hasMethod(t, "GetCameraToSubjectDistance")
+						and safeGet(t, "FIRST_PERSON_DISTANCE_THRESHOLD") ~= nil then
 						zoomController = t
 						return t
 					end
@@ -2237,18 +2284,23 @@ do
 
 	function Bridge.GetZoom()
 		local cams = resolve()
-		local ctrl = cams and cams.activeCameraController
-		if ctrl and type(ctrl.GetCameraToSubjectDistance) == "function" then
-			local ok, z = pcall(ctrl.GetCameraToSubjectDistance, ctrl)
+		local ctrl = cams and safeGet(cams, "activeCameraController")
+		if ctrl and hasMethod(ctrl, "GetCameraToSubjectDistance") then
+			local ok, z = callMethod(ctrl, "GetCameraToSubjectDistance")
 			if ok and type(z) == "number" then Diag.zoom = "camera-controller"; return z end
 		end
 		local zc = resolveZoom()
-		if zc and type(zc.GetZoomRadius) == "function" then
-			local ok, z = pcall(zc.GetZoomRadius, zc)
+		if zc and hasMethod(zc, "GetZoomRadius") then
+			local ok, z = callMethod(zc, "GetZoomRadius")
 			if ok and type(z) == "number" then Diag.zoom = "zoom-controller"; return z end
 		end
-		local cam = workspace.CurrentCamera -- last resort: how far the camera sits from its focus
-		return (cam.CFrame.Position - cam.Focus.Position).Magnitude
+		-- nothing in the engine answered: read the distance straight off the camera so the stats and
+		-- the recorded frames stay sane. This used to raise on top of everything else
+		Diag.zoom = "camera-cframe"
+		local cam = workspace.CurrentCamera
+		local ok, d = pcall(function() return (cam.CFrame.Position - cam.Focus.Position).Magnitude end)
+		if ok and type(d) == "number" then return d end
+		return 0
 	end
 
 	function Bridge.RemoveZoomSpring()
@@ -2264,57 +2316,55 @@ do
 		-- Read from the engine's own modules (Roblox/Core-Scripts, PlayerModule):
 		--   BaseCamera (the active camera controller) owns SetCameraToSubjectDistance
 		--   ZoomController owns SetZoomParameters(goal, delta) / ReleaseSpring, NOT the above
-		--   Player.CameraMaxZoomDistance is the engine-level bound that always exists
 		local cams = resolve()
-		local ctrl = cams and cams.activeCameraController
-		if ctrl and type(ctrl.SetCameraToSubjectDistance) == "function" then
-			local ok = pcall(ctrl.SetCameraToSubjectDistance, ctrl, zoom)
-			if ok then Diag.zoom = "camera-controller"; return end
+		local ctrl = cams and safeGet(cams, "activeCameraController")
+		if ctrl and hasMethod(ctrl, "SetCameraToSubjectDistance") then
+			local ok = callMethod(ctrl, "SetCameraToSubjectDistance", zoom)
+			if ok then Diag.zoomW = "camera-controller"; return end
 		end
 		local zc = resolveZoom()
-		if zc and type(zc.SetZoomParameters) == "function" then
-			local ok = pcall(zc.SetZoomParameters, zc, zoom, 0)
+		if zc and hasMethod(zc, "SetZoomParameters") then
+			local ok = callMethod(zc, "SetZoomParameters", zoom, 0)
 			if ok then
-				Diag.zoom = "zoom-controller"
+				Diag.zoomW = "zoom-controller"
 				-- delta 0 parks the spring; it has to be let go or the goal is never reached
-				if type(zc.ReleaseSpring) == "function" then pcall(zc.ReleaseSpring, zc) end
+				callMethod(zc, "ReleaseSpring")
 				return
 			end
 		end
 		-- nothing in the engine exposes the distance here. Deliberately left alone: writing
 		-- Player.CameraMaxZoomDistance used to clamp the player for the rest of the session, so
 		-- once a create-mode frame set it, zooming out never came back even after leaving create
-		Diag.zoom = "none"
+		Diag.zoomW = "none"
 	end
 
 	-- one line for the dbg panel: what the camera is and which zoom path the tool can reach
 	function Bridge.DescribeCamera()
 		local ok, line = pcall(function()
 			local cams = resolve()
-			local ctrl = cams and cams.activeCameraController
+			local ctrl = cams and safeGet(cams, "activeCameraController")
 			local cam = workspace.CurrentCamera
 			return string.format("cam %s  ctrl %s  zoompath %s",
 				cam and tostring(cam.CameraType and cam.CameraType.Name or cam.CameraType) or "none",
-				ctrl and tostring(ctrl.ClassName) or "no-player-module",
-				tostring(Diag.zoom))
+				ctrl and tostring(safeGet(ctrl, "ClassName") or "table") or "no-player-module",
+				tostring(Diag.zoomW))
 		end)
 		return ok and line or ("cam ? " .. tostring(line))
 	end
 
 	function Bridge.IsShiftlocked() -- true when shiftlock is currently on
 		local cams = resolve()
-		local ctrl = cams and cams.activeMouseLockController
-		if ctrl and type(ctrl.isMouseLocked) == "boolean" then return ctrl.isMouseLocked end
+		local ctrl = cams and safeGet(cams, "activeMouseLockController")
+		local locked = ctrl and safeGet(ctrl, "isMouseLocked")
+		if type(locked) == "boolean" then return locked end
 		local ok, icon = pcall(function() return LocalPlayer:GetMouse().Icon end)
 		return ok and icon == "rbxasset://textures/MouseLockedCursor.png"
 	end
 
 	function Bridge.ShiftlockSwitch() -- scripted toggle, works even while the key is blocked
 		local cams = resolve()
-		local ctrl = cams and cams.activeMouseLockController
-		if ctrl and type(ctrl.OnMouseLockToggled) == "function" then
-			pcall(ctrl.OnMouseLockToggled, ctrl)
-		end
+		local ctrl = cams and safeGet(cams, "activeMouseLockController")
+		if ctrl then callMethod(ctrl, "OnMouseLockToggled") end
 	end
 
 	function Bridge.LockShiftlock(lock)
@@ -2324,10 +2374,8 @@ do
 	function Bridge.ShiftlockRotation(value)
 		rotate = value and true or false
 		local cams = resolve()
-		local ctrl = cams and cams.activeCameraController
-		if ctrl and type(ctrl.UpdateMouseBehavior) == "function" then
-			pcall(ctrl.UpdateMouseBehavior, ctrl)
-		end
+		local ctrl = cams and safeGet(cams, "activeCameraController")
+		if ctrl then callMethod(ctrl, "UpdateMouseBehavior") end
 	end
 
 	function Bridge.Restore()
@@ -2342,10 +2390,8 @@ do
 		end
 		originals = {}
 		local cams = cameras
-		local ctrl = cams and cams.activeCameraController
-		if ctrl and type(ctrl.UpdateMouseBehavior) == "function" then
-			pcall(ctrl.UpdateMouseBehavior, ctrl)
-		end
+		local ctrl = cams and safeGet(cams, "activeCameraController")
+		if ctrl then callMethod(ctrl, "UpdateMouseBehavior") end
 	end
 
 	-- animation hooks are filled in by the Animate engine below
@@ -3622,23 +3668,29 @@ do
 	end
 
 	function SetStats(statMode, FrameData, FrameTime, frameNo)
-		if (GetSetting("Show Stats (" .. statMode .. ")") == 1) or (statMode == 3 and GetSetting("Playback Speed") ~= 1) then
-			if statMode == "Idle" then
-				SS.Idle(FrameTime, GetCameraZoom())
-			elseif statMode == "Create" then
-				SS.Create(paused, frameNo, FrameData)
-			elseif statMode == "Test" then
-				SS.Test(TestingTimer, GetSetting("Playback Speed"))
+		-- the stats panel runs on Heartbeat next to the frame loop; a broken camera or a label the
+		-- game took away must not be able to spam the log or stall anything else
+		local ok, err = pcall(function()
+			if (GetSetting("Show Stats (" .. statMode .. ")") == 1) or (statMode == 3 and GetSetting("Playback Speed") ~= 1) then
+				if statMode == "Idle" then
+					local okZoom, zoomNow = pcall(GetCameraZoom)
+					SS.Idle(FrameTime, okZoom and zoomNow or 0)
+				elseif statMode == "Create" then
+					SS.Create(paused, frameNo, FrameData)
+				elseif statMode == "Test" then
+					SS.Test(TestingTimer, GetSetting("Playback Speed"))
+				end
+			else
+				SS.Hide()
 			end
-		else
-			SS.Hide()
-		end
-		if merge then
-			SS.Merge(mergeReqDist, mergeCFrame, FrameData)
-			MergeStats.Visible = true
-		else
-			MergeStats.Visible = false
-		end
+			if merge then
+				SS.Merge(mergeReqDist, mergeCFrame, FrameData)
+				MergeStats.Visible = true
+			else
+				MergeStats.Visible = false
+			end
+		end)
+		if not ok then Diag.lastErr = "stats: " .. tostring(err) end
 	end
 
 	function GetCameraZoom()
@@ -3670,16 +3722,21 @@ do
 	function UpdateCamera(FrameData, UnlockShift)
 		if not SetCam() then return end
 
-		workspace.CurrentCamera.CFrame = TableToCFrame(FrameData.CamCframe)
+		-- every one of these touches a game-owned or admin-owned object, and none of them may abort
+		-- the caller: LoadFrame still has to place the character, replay the animation and set the
+		-- velocity for this frame. A camera the tool cannot reach is a degraded zoom, not a dead TAS
+		pcall(function()
+			workspace.CurrentCamera.CFrame = TableToCFrame(FrameData.CamCframe)
+		end)
 
 		if not UnlockShift then
-			local IsShiftLock = Bridge.IsShiftlocked() and 1 or 0
-			if IsShiftLock ~= FrameData.ShiftLock then
-				Bridge.ShiftlockSwitch()
+			local okLock, IsShiftLock = pcall(function() return Bridge.IsShiftlocked() and 1 or 0 end)
+			if okLock and IsShiftLock ~= FrameData.ShiftLock then
+				pcall(Bridge.ShiftlockSwitch)
 			end
 		end
 
-		SetCameraZoom(FrameData.Zoom, mode == 2)
+		pcall(SetCameraZoom, FrameData.Zoom, mode == 2)
 	end
 
 	function LoadFrame(FrameData, unpausing, backtrack)
@@ -4530,7 +4587,7 @@ do
 				string.format("rig %s  HRP %s  char %s", hum, root, charName),
 				okA and animLine or ("anim ? " .. tostring(animLine)),
 				okC and camLine or ("cam ? " .. tostring(camLine)),
-				"zoom " .. tostring(Diag.zoom),
+				"zoom " .. tostring(Diag.zoom) .. "  write " .. tostring(Diag.zoomW),
 				"place " .. tostring(game.PlaceId),
 				"err " .. ((Diag.lastErr ~= "" and Diag.lastErr) or "-"),
 			}, "\n")
